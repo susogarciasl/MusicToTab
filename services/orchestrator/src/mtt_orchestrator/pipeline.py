@@ -215,9 +215,7 @@ async def record_job_compute_event(
     try:
         async with sessionmaker() as session:
             job = await session.scalar(
-                select(ProcessingJob)
-                .where(ProcessingJob.id == uuid.UUID(job_id))
-                .with_for_update()
+                select(ProcessingJob).where(ProcessingJob.id == uuid.UUID(job_id)).with_for_update()
             )
             if job is None or (job.params or {}).get("execution_target") != "gpu":
                 return False
@@ -234,7 +232,9 @@ async def record_job_compute_event(
                 await session.commit()
             return added
     except Exception as exc:  # noqa: BLE001 - observabilidad best effort
-        log.warning("compute_timeline.write_failed", job_id=job_id, event=name, error=str(exc))
+        log.warning(
+            "compute_timeline.write_failed", job_id=job_id, compute_event=name, error=str(exc)
+        )
         return False
 
 

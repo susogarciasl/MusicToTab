@@ -1,13 +1,6 @@
 """Deletreo de alturas y armaduras (§6.5: elección de clave y alteraciones)."""
 
-SHARP_SPELLING: dict[int, tuple[str, int]] = {
-    0: ("C", 0), 1: ("C", 1), 2: ("D", 0), 3: ("D", 1), 4: ("E", 0), 5: ("F", 0),
-    6: ("F", 1), 7: ("G", 0), 8: ("G", 1), 9: ("A", 0), 10: ("A", 1), 11: ("B", 0),
-}  # fmt: skip
-FLAT_SPELLING: dict[int, tuple[str, int]] = {
-    0: ("C", 0), 1: ("D", -1), 2: ("D", 0), 3: ("E", -1), 4: ("E", 0), 5: ("F", 0),
-    6: ("G", -1), 7: ("G", 0), 8: ("A", -1), 9: ("A", 0), 10: ("B", -1), 11: ("B", 0),
-}  # fmt: skip
+FIFTHS_LETTERS = "FCGDAEB"
 
 MAJOR_FIFTHS: dict[str, int] = {
     "C": 0, "G": 1, "D": 2, "A": 3, "E": 4, "B": 5, "F#": 6, "C#": 7,
@@ -45,12 +38,40 @@ def key_alterations(fifths: int) -> dict[str, int]:
     return alts
 
 
+def spell_class(pitch_class: int, fifths: int = 0) -> tuple[str, int]:
+    """(nota, alteración) de una clase de altura dentro de una armadura.
+
+    Se escribe como el grado que representa: las siete notas de la escala y, fuera de ella, las
+    alteraciones habituales, de la tercera menor (♭3, ♭7) a la quinta aumentada (♯4, ♯1, ♯5). Así
+    la sensible del relativo menor sale como si♯ en do♯ menor y no como un do natural.
+    """
+    # Posición en el círculo de quintas con do = 0; hay una sola por clase entre ♭3 y ♯5.
+    position = fifths - 3 + (pitch_class * 7 - (fifths - 3)) % 12
+    letter = FIFTHS_LETTERS[(position + 1) % 7]
+    alter = (position + 1) // 7
+    if abs(alter) > 1 and position - fifths != 8:
+        # Un doble sostenido o bemol sólo se justifica en la sensible.
+        position += -12 if alter > 0 else 12
+        letter = FIFTHS_LETTERS[(position + 1) % 7]
+        alter = (position + 1) // 7
+    return letter, alter
+
+
+LETTER_CLASS = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+
+
 def spell_pitch(midi: int, fifths: int = 0) -> tuple[str, int, int]:
-    """(step, alter, octave) para una altura MIDI, con sostenidos o bemoles según la armadura."""
-    table = FLAT_SPELLING if fifths < 0 else SHARP_SPELLING
-    step, alter = table[midi % 12]
-    octave = midi // 12 - 1
-    return step, alter, octave
+    """(step, alter, octave) para una altura MIDI según la armadura."""
+    step, alter = spell_class(midi % 12, fifths)
+    return step, alter, (midi - alter - LETTER_CLASS[step]) // 12 - 1
+
+
+def transpose_key(key: tuple[str, str] | None, semitones: int) -> tuple[str, str] | None:
+    """Tonalidad transportada, con el nombre (en sostenidos) que usa el estimador."""
+    if key is None:
+        return None
+    index = (midi_from_name(f"{key[0]}4") + semitones) % 12
+    return NOTE_NAMES[index], key[1]
 
 
 def midi_from_name(name: str) -> int:
@@ -63,5 +84,4 @@ def midi_from_name(name: str) -> int:
         alter += 1 if rest[0] == "#" else -1
         rest = rest[1:]
     octave = int(rest)
-    base = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}[letter]
-    return (octave + 1) * 12 + base + alter
+    return (octave + 1) * 12 + LETTER_CLASS[letter] + alter

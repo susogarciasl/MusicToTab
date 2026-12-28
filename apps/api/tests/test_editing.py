@@ -1,5 +1,8 @@
 """Edición optimista, MusicXML bajo demanda y regeneración (F2.4, F2.9, F2.13)."""
 
+import io
+
+import mido
 import pytest
 from httpx import AsyncClient
 from mtt_core.db import create_sessionmaker
@@ -120,7 +123,7 @@ async def test_musicxml_endpoint(client: AsyncClient, auth_headers, scored):
     r = await client.get(f"/v1/score-versions/{scored['version']}/musicxml", headers=auth_headers)
     assert r.status_code == 200
     assert "recordare.musicxml" in r.headers["content-type"]
-    assert "<score-partwise" in r.text and "<clef>" in r.text
+    assert "<score-partwise" in r.text and "<clef" in r.text
     # coloreado por confianza opcional
     r = await client.get(
         f"/v1/score-versions/{scored['version']}/musicxml?color_by_confidence=true",
@@ -288,43 +291,25 @@ async def test_regenerate_rejects_empty_interval(client: AsyncClient, auth_heade
     assert r.status_code == 422
 
 
-async def test_arrange_piano_from_bass_track(client: AsyncClient, auth_headers, scored):
-    """Genera un arreglo de piano desde la pista de bajo sembrada (F3.11-F3.13)."""
-    r = await client.post(
-        f"/v1/tracks/{scored['track']}/arrange",
+async def test_exports_can_be_transposed(client: AsyncClient, auth_headers, scored, storage):
+    """MIDI y partitura dos tonos más bajos, sin tocar la versión guardada."""
+    v = scored["version"]
+    made = await client.post(
+        f"/v1/score-versions/{v}/exports",
         headers=auth_headers,
-        json={"difficulty": "intermediate"},
+        json={"format": "midi", "semitones": -4},
     )
-    assert r.status_code == 201, r.text
-    track = r.json()
-    assert track["instrument"] == "piano"
-    assert track["source_type"] == "arrangement"  # pista distinta, etiquetada (F3.13)
-    assert track["versions"][0]["parameters"]["difficulty"] == "intermediate"
-    assert track["versions"][0]["n_events"] > 0
+    assert made.status_code == 201, made.text
+    data = await storage.get_bytes(made.json()["download_url"].removeprefix("local://"))
+    midi = mido.MidiFile(file=io.BytesIO(data))
+    assert {m.note for t in midi.tracks for m in t if m.type == "note_on"} == {36, 41}
+    plain = (await client.get(f"/v1/score-versions/{v}/musicxml", headers=auth_headers)).text
+    lower = (
+        await client.get(f"/v1/score-versions/{v}/musicxml?semitones=-4", headers=auth_headers)
+    ).text
+    assert plain != lower
+    far = await client.get(f"/v1/score-versions/{v}/musicxml?semitones=20", headers=auth_headers)
+    assert far.status_code == 422
+    events = (await client.get(f"/v1/score-versions/{v}/events", headers=auth_headers)).json()
+    assert {e["pitch_midi"] for e in events["events"] if e["type"] == "note"} == {40, 45}
 
-    # el MusicXML del arreglo se reparte en dos manos
-    version_id = track["versions"][0]["id"]
-    xml = (await client.get(f"/v1/score-versions/{version_id}/musicxml", headers=auth_headers)).text
-    assert "Piano (mano derecha)" in xml and "Piano (mano izquierda)" in xml
-
-
-async def test_arrange_requires_bass_track(client: AsyncClient, auth_headers, scored):
-    # crea una pista de batería y comprueba que no se puede arreglar desde ella
-    app = client._transport.app  # type: ignore[attr-defined]
-    from mtt_core.db import create_sessionmaker
-    from mtt_core.models import Track
-
-    sm = create_sessionmaker(app.state.engine)
-    async with sm() as s:
-        import uuid
-
-        drums = Track(
-            project_id=uuid.UUID(scored["project"]), instrument="drums", source_type="transcription"
-        )
-        s.add(drums)
-        await s.commit()
-        drums_id = str(drums.id)
-    r = await client.post(
-        f"/v1/tracks/{drums_id}/arrange", headers=auth_headers, json={"difficulty": "basic"}
-    )
-    assert r.status_code == 422

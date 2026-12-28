@@ -17,7 +17,7 @@ test("armoniza paneles y reserva un escenario central útil", async ({ page }, t
     await expect(source).toBeHidden();
     const trackBox = await tracks.boundingBox();
     expect(trackBox?.width ?? 0).toBeGreaterThan(viewport.width * 0.9);
-    await page.locator(".studio-navigation-compact").getByRole("button", { name: "Prepare" }).click();
+    await page.locator(".studio-navigation-compact").getByRole("button", { name: "Song" }).click();
     await expect(source).toBeVisible();
     await page.locator(".studio-navigation-compact").getByRole("button", { name: /Tracks/ }).click();
     await expect(source).toBeHidden();
@@ -46,8 +46,8 @@ test("cambiar de móvil a escritorio no reinicia selección ni posición", async
   const desktopVoice = page.locator(".mixer-track-desktop").nth(1).locator(".mixer-select-toggle");
   await expect(desktopVoice).toHaveAttribute("aria-pressed", "false");
 
-  await page.getByRole("button", { name: /TRANSCRIPTIONS/ }).click();
-  await expect(page.getByText("Loading MIDI events…")).toBeHidden();
+  await page.getByRole("button", { name: /^SCORES/ }).click();
+  await expect(page.getByText("Loading the notes…")).toBeHidden();
   const seek = page.getByRole("slider", { name: "MIDI position" });
   await seek.fill("1");
   await page.setViewportSize({ width: 390, height: 844 });

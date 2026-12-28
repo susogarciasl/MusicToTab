@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     # Almacenamiento de artefactos (ADR-0004)
     storage_backend: Literal["s3", "local", "azure_blob"] = "s3"
     local_storage_dir: str = "./data/storage"
+    # Ruta pública de `/v1/storage` vista por el navegador (p. ej. "/api/v1/storage").
+    local_storage_public_base: str | None = None
     s3_endpoint: str = "http://localhost:9000"
     s3_public_endpoint: str | None = None  # host que verá el navegador en URLs firmadas
     s3_access_key: str = "minio"

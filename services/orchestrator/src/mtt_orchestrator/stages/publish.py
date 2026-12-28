@@ -168,16 +168,21 @@ async def _delete_export_rows(ctx: StageContext, exports: list[Export]) -> None:
 async def _prune_replaced_versions(
     ctx: StageContext, replacements: dict[uuid.UUID, uuid.UUID]
 ) -> None:
-    """Hace efectivo el reemplazo tras publicar correctamente los nuevos artefactos."""
+    """Hace efectivo el reemplazo tras publicar correctamente los nuevos artefactos.
+
+    Queda también la versión inmediatamente anterior, para poder volver a ella.
+    """
     for track_id, current_id in replacements.items():
         old_ids = list(
             await ctx.session.scalars(
-                select(ScoreVersion.id).where(
+                select(ScoreVersion.id)
+                .where(
                     ScoreVersion.track_id == track_id,
                     ScoreVersion.id != current_id,
                 )
+                .order_by(ScoreVersion.revision.desc())
             )
-        )
+        )[1:]
         if not old_ids:
             continue
         old_exports = list(
@@ -210,7 +215,14 @@ async def run(ctx: StageContext) -> dict[str, Any]:
     for instrument, info in post["versions"].items():
         vid = uuid.UUID(info["score_version_id"])
         replacements[uuid.UUID(info["track_id"])] = vid
-        data, _ = await build_midi_export(ctx.session, ctx.project.id, [vid], tempo, num, den)
+        data, _ = await build_midi_export(
+            ctx.session,
+            ctx.project.id,
+            [vid],
+            info.get("tempo_bpm", tempo),
+            info.get("numerator", num),
+            info.get("denominator", den),
+        )
         exp = await _store_export(ctx, f"{base}/{instrument}.mid", data, "audio/midi", "midi", vid)
         exports[instrument] = {"export_id": str(exp.id), "key": exp.uri, "bytes": len(data)}
         xml = await build_musicxml_export(ctx.session, [vid], title=ctx.project.title)

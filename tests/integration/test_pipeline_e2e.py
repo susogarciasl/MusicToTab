@@ -24,11 +24,27 @@ from mtt_core.models import (
     User,
 )
 from mtt_core.storage import LocalStorage
+from mtt_orchestrator.muscriptor_client import collect_muscriptor_events
 from mtt_orchestrator.pipeline import run_stage
-from mtt_orchestrator.stages import register_all_stages
+from mtt_orchestrator.stages import register_all_stages, transcribe
 from sqlalchemy import select
 
 register_all_stages()
+
+DRUM_PITCH = {"kick": 36, "snare": 38, "hihat_closed": 42, "hihat_open": 46}
+
+
+def _muscriptor_events(ann, instruments):
+    """Lo que enviaría MuScriptor de la canción sintética: las notas que de verdad suenan."""
+    notes = [("electric_bass", on, off, midi) for on, off, midi in ann.bass_notes]
+    notes += [("drums", on, on + 0.05, DRUM_PITCH[name]) for on, name in ann.hits]
+    for index, (instrument, on, off, pitch) in enumerate(notes):
+        if instruments and instrument not in instruments:
+            continue
+        start = {"instrument": instrument, "pitch": pitch, "start_time": on}
+        yield {"type": "start", "index": index, **start}
+        yield {"type": "end", "start_event_index": index, "end_time": off}
+    yield {"type": "transcription_complete", "beat_grid": None}
 
 
 class QueueSim:
@@ -47,7 +63,7 @@ class QueueSim:
 
 
 @pytest.fixture
-async def pipeline_env(tmp_path: Path):
+async def pipeline_env(tmp_path: Path, monkeypatch):
     settings = Settings(
         database_url="sqlite+aiosqlite:///:memory:",
         storage_backend="local",
@@ -64,6 +80,11 @@ async def pipeline_env(tmp_path: Path):
     mix, _, _, ann = synth_song(bpm=120.0, bars=4, sr=22050, seed=3)
     wav = tmp_path / "song.wav"
     save_wav(wav, mix, ann.sr)
+
+    async def fake_muscriptor(path, *, instruments=None, **_):
+        return collect_muscriptor_events(_muscriptor_events(ann, instruments))
+
+    monkeypatch.setattr(transcribe, "transcribe_with_muscriptor", fake_muscriptor)
 
     async with sessionmaker() as session:
         user = User(email="e2e@example.com", password_hash="x")
@@ -158,21 +179,23 @@ async def test_full_pipeline_on_synthetic_song(pipeline_env):
 
         # Pistas y versiones inmutables
         tracks = {t.instrument: t for t in (await session.scalars(select(Track))).all()}
-        assert set(tracks) == {"bass", "drums"}
+        assert set(tracks) == {"electric_bass", "drums"}
         versions = (await session.scalars(select(ScoreVersion))).all()
         assert len(versions) == 2 and all(v.revision == 1 for v in versions)
 
-        # Eventos: confianza y procedencia en todos los automáticos (criterio A4)
+        # Eventos: procedencia en todos los automáticos (criterio A4)
         bass_events = (
             await session.scalars(
-                select(MusicalEventRow).where(MusicalEventRow.track_id == tracks["bass"].id)
+                select(MusicalEventRow).where(
+                    MusicalEventRow.track_id == tracks["electric_bass"].id
+                )
             )
         ).all()
         notes = [e for e in bass_events if e.type == "note"]
         assert len(notes) >= 12
         for e in notes:
-            assert e.confidence and e.confidence.get("pitch") is not None
-            assert e.provenance and e.provenance["model"] == "pyin-bass"
+            assert not e.confidence  # MuScriptor no la da: no se inventa
+            assert e.provenance and e.provenance["model"] == "muscriptor-medium"
             assert e.measure is not None and e.beat is not None
         detected = {(round(e.time_seconds, 1), e.pitch_midi) for e in notes}
         ref = env["annotations"].bass_notes
@@ -196,10 +219,10 @@ async def test_full_pipeline_on_synthetic_song(pipeline_env):
         exports = (await session.scalars(select(Export))).all()
         names = {e.uri.rsplit("/", 1)[-1] for e in exports}
         assert names == {
-            "bass.mid",
+            "electric_bass.mid",
             "drums.mid",
             "all.mid",
-            "bass.musicxml",
+            "electric_bass.musicxml",
             "drums.musicxml",
             "all.musicxml",
         }
@@ -225,7 +248,7 @@ async def test_full_pipeline_on_synthetic_song(pipeline_env):
         for e in tabbed:
             assert 1 <= e.tablature["string"] <= 4  # bajo de 4 cuerdas
             assert e.tablature["fret"] >= 0
-        bass_track = tracks["bass"]
+        bass_track = tracks["electric_bass"]
         bass_version = (
             await session.scalars(
                 select(ScoreVersion).where(ScoreVersion.track_id == bass_track.id)
@@ -237,7 +260,7 @@ async def test_full_pipeline_on_synthetic_song(pipeline_env):
 
 async def test_rerun_reuses_artifacts_and_creates_new_version(pipeline_env):
     """Regeneración: un segundo trabajo con los mismos parámetros reutiliza preproceso,
-    separación y análisis (idempotencia) y crea la revisión 2 de cada pista (criterio A5)."""
+    separación y análisis (idempotencia) y sustituye cada pista por su revisión 2."""
     env = pipeline_env
     first = await _run_all(env)
     assert first.state == JobState.COMPLETED
@@ -264,21 +287,21 @@ async def test_rerun_reuses_artifacts_and_creates_new_version(pipeline_env):
             (await session.scalars(select(AudioAsset).where(AudioAsset.kind == "stem"))).all()
         )
         assert stems_after == stems_before  # no se volvió a separar
-        # cada re-transcripción conserva el snapshot anterior y crea una revisión hija
+        # volver a transcribir sustituye las pistas; la versión anterior se puede recuperar
         all_versions = (await session.scalars(select(ScoreVersion))).all()
         assert sorted(v.revision for v in all_versions) == [1, 1, 2, 2]
-        assert sum(v.parent_id is None for v in all_versions) == 2
+        assert len((await session.scalars(select(Track))).all()) == 2
 
 
-async def test_regeneration_of_interval_reuses_separation_and_analysis(pipeline_env):
-    """Regeneración por intervalo (F2.14): un trabajo con `segment`/`regenerate` distinto
-    reutiliza separación y análisis (mismo audio y perfil) y solo recalcula la transcripción."""
+async def test_regeneration_of_interval_says_it_is_not_available(pipeline_env):
+    """MuScriptor transcribe la pista entera: pedir un intervalo falla con el motivo y no toca
+    las versiones que ya había."""
     env = pipeline_env
     first = await _run_all(env)
     assert first.state == JobState.COMPLETED
     async with env["sessionmaker"]() as session:
         bass_track = (
-            await session.scalars(select(Track).where(Track.instrument == "bass"))
+            await session.scalars(select(Track).where(Track.instrument == "electric_bass"))
         ).first()
         base_version = (
             await session.scalars(
@@ -309,37 +332,23 @@ async def test_regeneration_of_interval_reuses_separation_and_analysis(pipeline_
         env["ids"]["job"] = regen_job.id
 
     regen = await _run_all(env)
-    assert regen.state == JobState.COMPLETED
-    # La etapa completa se reutiliza por idempotencia y referencia los mismos assets, sin crear
-    # stems nuevos. El resultado restaurado es el snapshot original de la etapa.
-    assert (
-        regen.stage_results["separate"]["stems"]["bass"]
-        == first.stage_results["separate"]["stems"]["bass"]
-    )
-    assert regen.stage_results["analyze"] == first.stage_results["analyze"]
+    assert regen.state == JobState.FAILED
+    assert "Partial regeneration is not yet available" in str(regen.error)
     async with env["sessionmaker"]() as session:
-        stems_after = len(
-            (await session.scalars(select(AudioAsset).where(AudioAsset.kind == "stem"))).all()
+        assert (
+            len((await session.scalars(select(AudioAsset).where(AudioAsset.kind == "stem"))).all())
+            == stems_before
         )
-        assert stems_after == stems_before  # no se volvió a separar
-        # nueva revisión de bajo, hija de la base, con eventos fusionados
-        bass_versions = sorted(
-            (
-                await session.scalars(
-                    select(ScoreVersion).where(ScoreVersion.track_id == bass_track.id)
-                )
-            ).all(),
-            key=lambda v: v.revision,
-        )
-        # la regeneración crea una hija y conserva la base
-        assert len(bass_versions) == 2
-        assert bass_versions[-1].revision == 2
-        assert bass_versions[-1].parent_id == bass_versions[0].id
+        versions = (
+            await session.scalars(
+                select(ScoreVersion).where(ScoreVersion.track_id == bass_track.id)
+            )
+        ).all()
+        assert [v.id for v in versions] == [base_version.id]
 
 
-async def test_chained_edit_regenerate_export(pipeline_env):
-    """F2.18: pipeline → edición humana (nueva revisión) → regeneración de intervalo sobre la
-    versión editada → exportar MusicXML válido. Cubre la cadena completa de la Fase 2."""
+async def test_edited_version_is_exported(pipeline_env):
+    """Canalización → edición humana (revisión nueva) → MusicXML válido con la nota cambiada."""
     from lxml import etree
     from mtt_orchestrator.stages.publish import build_musicxml_export, load_version_events
 
@@ -348,7 +357,9 @@ async def test_chained_edit_regenerate_export(pipeline_env):
     assert first.state == JobState.COMPLETED
 
     async with env["sessionmaker"]() as session:
-        bass = (await session.scalars(select(Track).where(Track.instrument == "bass"))).first()
+        bass = (
+            await session.scalars(select(Track).where(Track.instrument == "electric_bass"))
+        ).first()
         rev1 = (
             await session.scalars(select(ScoreVersion).where(ScoreVersion.track_id == bass.id))
         ).first()
@@ -391,44 +402,12 @@ async def test_chained_edit_regenerate_export(pipeline_env):
         await session.commit()
         rev2_id = rev2.id
 
-    # Regeneración de un intervalo tomando como base la revisión editada
     async with env["sessionmaker"]() as session:
-        regen_job = ProcessingJob(
-            project_id=env["ids"]["project"],
-            state=JobState.QUEUED,
-            stage=STAGES[0],
-            params={
-                **first.params,
-                "instruments": [{"type": "bass"}],
-                "segment": [1.0, 5.0],
-                "regenerate": {
-                    "base_version_id": str(rev2_id),
-                    "start_seconds": 1.0,
-                    "end_seconds": 5.0,
-                },
-            },
-        )
-        session.add(regen_job)
-        await session.commit()
-        env["ids"]["job"] = regen_job.id
-    regen = await _run_all(env)
-    assert regen.state == JobState.COMPLETED
-
-    async with env["sessionmaker"]() as session:
-        bass = (await session.scalars(select(Track).where(Track.instrument == "bass"))).first()
-        bass_versions = sorted(
-            (
-                await session.scalars(select(ScoreVersion).where(ScoreVersion.track_id == bass.id))
-            ).all(),
-            key=lambda v: v.revision,
-        )
-        rev3 = bass_versions[-1]
-        # historial completo y encadenado: automática → humana → regenerada
-        assert len(bass_versions) == 3 and rev3.revision == 3
-        assert bass_versions[1].parent_id == bass_versions[0].id
-        assert rev3.parent_id == bass_versions[1].id
+        assert edited == 1
+        original = await build_musicxml_export(session, [rev1.id], title="Cadena")
         # Exportar MusicXML de la versión final y validar
-        xml = await build_musicxml_export(session, [rev3.id], title="Cadena")
+        xml = await build_musicxml_export(session, [rev2_id], title="Cadena")
         doc = etree.fromstring(xml.encode("utf-8"))
         assert etree.QName(doc).localname == "score-partwise"
         assert doc.findall(".//{*}measure")
+        assert xml != original

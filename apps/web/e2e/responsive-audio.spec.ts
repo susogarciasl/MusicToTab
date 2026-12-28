@@ -7,6 +7,19 @@ async function openAudio(page: Page) {
   await page.locator(".audio-mixer").waitFor({ state: "visible" });
 }
 
+/** Acepta lo que el atajo ha dejado relleno en el panel y devuelve lo que se pide. */
+async function sendRequest(page: Page) {
+  const wants = page.getByRole("dialog", { name: "Now I want…" });
+  await expect(wants).toBeVisible();
+  const sent = page.waitForRequest(
+    (request) => request.method() === "POST" && request.url().endsWith("/requests"),
+  );
+  await wants.getByRole("button", { name: /^Create it/ }).click();
+  const body = (await sent).postDataJSON();
+  await expect(wants).toBeHidden();
+  return body;
+}
+
 test("presenta filas densas o tarjetas sin desbordar según el espacio", async ({ page }, testInfo) => {
   await openAudio(page);
   const viewport = testInfo.project.use.viewport as { width: number; height: number };
@@ -81,7 +94,6 @@ test("opera mezcla, seek, tono, analizador y acciones de pista con tacto", async
   await expect(pitch).toHaveValue("0");
   await expect(page.getByRole("button", { name: "Download mix MP3" })).toBeVisible();
 
-  // The first playback gesture loads and starts the Signalsmith WASM/AudioWorklet.
   await page.getByRole("button", { name: "Play", exact: true }).click();
   await expect(page.locator(".audio-mixer .studio-inline-error")).toHaveCount(0);
 
@@ -102,7 +114,8 @@ test("opera mezcla, seek, tono, analizador y acciones de pista con tacto", async
   await cards.nth(1).getByRole("button", { name: /Vocals options/ }).click();
   const sheet = page.getByRole("dialog", { name: "Vocals options" });
   await expect(sheet).toBeVisible();
-  await expect(sheet.getByRole("button", { name: /Transcribe this track/ })).toBeDisabled();
+  // Con un trabajo en marcha también se puede pedir: se pone a la cola.
+  await expect(sheet.getByRole("button", { name: "Get the notes of this track" })).toBeEnabled();
   await expect(sheet.getByRole("button", { name: "Download MP3" })).toBeVisible();
   await sheet.getByRole("button", { name: "Close options" }).click();
   await expect(sheet).toBeHidden();
@@ -112,7 +125,7 @@ test("opera mezcla, seek, tono, analizador y acciones de pista con tacto", async
   for (let index = 2; index < 7; index += 1) {
     await cards.nth(index).getByRole("button", { name: /options/i }).click();
     const trackSheet = page.locator(".mobile-track-sheet");
-    await expect(trackSheet.getByRole("button", { name: "Transcribe this track now" })).toBeVisible();
+    await expect(trackSheet.getByRole("button", { name: "Get the notes of this track" })).toBeVisible();
     await trackSheet.getByRole("button", { name: "Close options" }).click();
   }
 });
@@ -120,86 +133,25 @@ test("opera mezcla, seek, tono, analizador y acciones de pista con tacto", async
 test("transcribes a regular stem with the default MuScriptor model", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "phone-reference", "Flujo funcional único");
   await installMusicToTabMocks(page, { initialJobs: [] });
-  await page.route(
-    `**/mock-api/v1/projects/${PROJECT_ID}/transcriptions`,
-    async (route) => {
-      await route.fulfill({
-        status: 201,
-        contentType: "application/json",
-        body: JSON.stringify({
-          job_id: "job-stem-transcription",
-          kind: "transcription",
-          state: "queued",
-          cancel_requested: false,
-          stage: "preprocess",
-          detail: null,
-          progress: 0,
-          retries: 0,
-          error: null,
-          estimated_stages: ["preprocess", "transcribe", "publish"],
-          stage_results: {},
-          compute_boot_id: null,
-          compute_phase: null,
-          compute_timeline: [],
-          created_at: null,
-          updated_at: null,
-        }),
-      });
-    },
-  );
   await page.goto(`/projects/${PROJECT_ID}?view=audio`);
   await page.locator(".audio-mixer").waitFor({ state: "visible" });
 
   const guitar = page.locator(".mixer-track-mobile").nth(5);
   await guitar.getByRole("button", { name: /Guitar options/ }).click();
-  const requestPromise = page.waitForRequest(
-    (request) => request.method() === "POST" && request.url().endsWith("/transcriptions"),
-  );
   await page
     .getByRole("dialog", { name: "Guitar options" })
-    .getByRole("button", { name: "Transcribe this track now" })
+    .getByRole("button", { name: "Get the notes of this track" })
     .click();
-
-  const request = await requestPromise;
-  expect(request.postDataJSON()).toMatchObject({
-    audio_asset_id: "asset-stem-5",
-    transcription_engine: "muscriptor",
-    transcription_backend: "muscriptor",
-    instruments: [],
+  expect(await sendRequest(page)).toMatchObject({
+    goal: "notes",
+    source: "guitar",
+    backend: "muscriptor",
   });
-  expect(request.postDataJSON()).not.toHaveProperty("separation_profile");
 });
 
 test("lets a Piano stem opt into the specialized model", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "phone-reference", "Single functional flow");
   await installMusicToTabMocks(page, { initialJobs: [] });
-  await page.route(
-    `**/mock-api/v1/projects/${PROJECT_ID}/transcriptions`,
-    async (route) => {
-      await route.fulfill({
-        status: 202,
-        contentType: "application/json",
-        body: JSON.stringify({
-          job_id: "job-specialized-piano",
-          kind: "transcription",
-          state: "queued",
-          cancel_requested: false,
-          stage: "preprocess",
-          detail: null,
-          progress: 0,
-          retries: 0,
-          error: null,
-          estimated_stages: ["preprocess", "transcribe", "publish"],
-          stage_results: {},
-          compute_boot_id: null,
-          compute_phase: null,
-          compute_timeline: [],
-          created_at: null,
-          updated_at: null,
-        }),
-      });
-    },
-  );
   await page.goto(`/projects/${PROJECT_ID}?view=audio`);
   await page.locator(".audio-mixer").waitFor({ state: "visible" });
 
@@ -211,50 +163,17 @@ test("lets a Piano stem opt into the specialized model", async ({ page }, testIn
   await modelSwitch.check();
   await expect(modelSwitch).toBeChecked();
 
-  const requestPromise = page.waitForRequest(
-    (request) => request.method() === "POST" && request.url().endsWith("/transcriptions"),
-  );
-  await sheet.getByRole("button", { name: "Transcribe this track now" }).click();
-
-  const request = await requestPromise;
-  expect(request.postDataJSON()).toMatchObject({
-    audio_asset_id: "asset-stem-2",
-    transcription_engine: "muscriptor",
-    transcription_backend: "high_resolution_piano",
-    instruments: [],
+  await sheet.getByRole("button", { name: "Get the notes of this track" }).click();
+  expect(await sendRequest(page)).toMatchObject({
+    goal: "notes",
+    source: "piano",
+    backend: "high_resolution_piano",
   });
 });
 
-test("separa el stem Guitar en Lead y Rhythm mediante un diálogo propio", async ({ page }, testInfo) => {
+test("separa el stem Guitar en Lead y Rhythm desde su atajo", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "phone-reference", "Flujo funcional único");
   await installMusicToTabMocks(page, { initialJobs: [] });
-  await page.route(
-    `**/mock-api/v1/projects/${PROJECT_ID}/guitar-separations`,
-    async (route) => {
-      await route.fulfill({
-        status: 202,
-        contentType: "application/json",
-        body: JSON.stringify({
-          job_id: "job-guitar-separation",
-          kind: "guitar_separation",
-          state: "queued",
-          cancel_requested: false,
-          stage: "preprocess",
-          detail: null,
-          progress: 0,
-          retries: 0,
-          error: null,
-          estimated_stages: ["preprocess", "separate"],
-          stage_results: {},
-          compute_boot_id: null,
-          compute_phase: null,
-          compute_timeline: [],
-          created_at: null,
-          updated_at: null,
-        }),
-      });
-    },
-  );
   await page.goto(`/projects/${PROJECT_ID}?view=audio`);
   await page.locator(".audio-mixer").waitFor({ state: "visible" });
 
@@ -264,15 +183,7 @@ test("separa el stem Guitar en Lead y Rhythm mediante un diálogo propio", async
     .getByRole("dialog", { name: "Guitar options" })
     .getByRole("button", { name: "Split into lead and rhythm guitars" })
     .click();
-  const confirmation = page.getByRole("dialog", { name: "SPLIT GUITARS" });
-  await expect(confirmation).toBeVisible();
-  const requestPromise = page.waitForRequest(
-    (request) => request.method() === "POST" && request.url().endsWith("/guitar-separations"),
-  );
-  await confirmation.getByRole("button", { name: "Split guitars" }).click();
-
-  const request = await requestPromise;
-  expect(request.postDataJSON()).toEqual({ audio_asset_id: "asset-stem-5" });
+  expect(await sendRequest(page)).toEqual({ goal: "stems", split_guitars: true, redo: false });
 });
 
 test("Lead y Rhythm sustituyen a la pista Guitar original tras el split", async ({ page }, testInfo) => {
@@ -300,7 +211,52 @@ test("Lead y Rhythm sustituyen a la pista Guitar original tras el split", async 
   await page.goto(`/projects/${PROJECT_ID}?view=audio`);
   await page.locator(".audio-mixer").waitFor({ state: "visible" });
 
-  await expect(page.getByText("Guitar", { exact: true })).toHaveCount(0);
-  await expect(page.getByText("Lead guitar", { exact: true })).toHaveCount(2);
-  await expect(page.getByText("Rhythm guitar", { exact: true })).toHaveCount(2);
+  const mixer = page.locator(".audio-mixer");
+  await expect(mixer.getByText("Guitar", { exact: true })).toHaveCount(0);
+  await expect(mixer.getByText("Lead guitar", { exact: true })).toHaveCount(2);
+  await expect(mixer.getByText("Rhythm guitar", { exact: true })).toHaveCount(2);
+});
+
+test("el original y las pistas separadas no suenan a la vez", async ({ page }, testInfo) => {
+  test.skip(!["phone-reference", "desktop"].includes(testInfo.project.name), "Flujo funcional");
+  await openAudio(page);
+  const rows = page.locator(
+    testInfo.project.name === "desktop" ? ".mixer-track-desktop" : ".mixer-track-mobile",
+  );
+  const include = (index: number) => rows.nth(index).locator(".mixer-select-toggle");
+  const pressed = () =>
+    rows.locator(".mixer-select-toggle").evaluateAll((buttons) =>
+      buttons.map((button) => button.getAttribute("aria-pressed") === "true"),
+    );
+  const before = await pressed();
+  expect(before[0]).toBe(false);
+  expect(before.slice(1)).toContain(true);
+
+  await include(0).click();
+  expect(await pressed()).toEqual(before.map((_, index) => index === 0));
+  await include(0).click();
+  expect(await pressed()).toEqual(before);
+
+  // Solo sobre el original lo activa; volver a una pista lo quita.
+  await rows.nth(0).locator(".solo").click();
+  expect(await pressed()).toEqual(before.map((_, index) => index === 0));
+  await include(1).click();
+  expect(await pressed()).toEqual(before.map((_, index) => index === 1));
+});
+
+test("el dibujo de cada pista es el de su sonido", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "phone-reference", "Flujo funcional único");
+  await openAudio(page);
+  const bars = (label: string) =>
+    page
+      .locator(".mixer-track-mobile")
+      .filter({ hasText: label })
+      .locator(".mini-waveform i")
+      .evaluateAll((items) => items.map((item) => parseFloat((item as HTMLElement).style.height)));
+  await expect.poll(async () => Math.max(...(await bars("Drums")))).toBeGreaterThan(50);
+  const drums = await bars("Drums");
+  // Calla los primeros 20 segundos de 248.
+  expect(drums.slice(0, 8).every((height) => height < 5)).toBe(true);
+  expect(drums.slice(9).every((height) => height > 50)).toBe(true);
+  expect((await bars("Vocals"))[0]).toBeGreaterThan(50);
 });

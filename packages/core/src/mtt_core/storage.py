@@ -1,4 +1,4 @@
-"""Almacén de artefactos: Azure Blob/S3 en despliegue y ficheros locales en tests."""
+"""Almacén de artefactos: Azure Blob, S3 o ficheros locales (tests y servidor único)."""
 
 import asyncio
 import hashlib
@@ -8,6 +8,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlparse
+
+import jwt
 
 from mtt_core.config import Settings
 
@@ -40,10 +42,24 @@ def sha256_file(path: Path) -> str:
 
 
 class LocalStorage:
-    """Claves → ficheros bajo un directorio raíz. Pensado para tests y desarrollo sin MinIO."""
+    """Claves → ficheros bajo un directorio raíz.
 
-    def __init__(self, root: Path):
+    Con `public_base` sirve también a un despliegue de un solo servidor sin MinIO: las URLs
+    firmadas apuntan a la propia API (`/v1/storage/{token}`) y son relativas, así que valen con
+    cualquier nombre por el que se entre. Sin él (tests) devuelve `local://clave`.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        public_base: str | None = None,
+        secret: str = "",
+        presign_expire: int = 3600,
+    ):
         self.root = Path(root)
+        self.public_base = public_base.rstrip("/") if public_base is not None else None
+        self.secret = secret
+        self.presign_expire = presign_expire
         self.root.mkdir(parents=True, exist_ok=True)
 
     def _path(self, key: str) -> Path:
@@ -80,11 +96,33 @@ class LocalStorage:
             return None
         return ObjectInfo(size=p.stat().st_size, content_type=None)
 
+    def _sign(self, key: str, method: str, filename: str | None = None) -> str:
+        if self.public_base is None:
+            return f"local://{key}"
+        payload = {
+            "aud": "mtt-storage",
+            "key": key,
+            "method": method,
+            "filename": filename,
+            "exp": datetime.now(UTC) + timedelta(seconds=self.presign_expire),
+        }
+        return f"{self.public_base}/{jwt.encode(payload, self.secret, algorithm='HS256')}"
+
+    def resolve_signed(self, token: str, method: str) -> tuple[Path, str | None]:
+        """Ruta y nombre de descarga de una URL firmada; `PermissionError` si no es válida."""
+        try:
+            data = jwt.decode(token, self.secret, algorithms=["HS256"], audience="mtt-storage")
+        except jwt.PyJWTError as exc:
+            raise PermissionError("Invalid or expired link") from exc
+        if data.get("method") != method:
+            raise PermissionError("The link does not allow this operation")
+        return self._path(data["key"]), data.get("filename")
+
     async def presign_put(self, key: str, content_type: str | None = None) -> str:
-        return f"local://{key}"
+        return self._sign(key, "PUT")
 
     async def presign_get(self, key: str, filename: str | None = None) -> str:
-        return f"local://{key}"
+        return self._sign(key, "GET", filename)
 
     async def delete_object(self, key: str) -> bool:
         p = self._path(key)
@@ -443,7 +481,12 @@ async def close_storage(storage: Storage) -> None:
 
 def build_storage(settings: Settings) -> Storage:
     if settings.storage_backend == "local":
-        return LocalStorage(Path(settings.local_storage_dir))
+        return LocalStorage(
+            Path(settings.local_storage_dir),
+            public_base=settings.local_storage_public_base,
+            secret=settings.jwt_secret,
+            presign_expire=settings.presign_expire_seconds,
+        )
     if settings.storage_backend == "azure_blob":
         return AzureBlobStorage(
             account_url=settings.azure_storage_account_url,

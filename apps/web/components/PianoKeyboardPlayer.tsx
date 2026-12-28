@@ -3,12 +3,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Smplr } from "smplr";
 import { apiFetch } from "../lib/api";
-import { fetchMusicXml, type MusicalEvent } from "../lib/score";
+import { downloadScorePdf, exportFilename, saveFile } from "../lib/engraving";
+import type { MusicalEvent } from "../lib/score";
 
 interface Props {
   versionId: string;
   instrument: string;
   exportsOnly?: boolean;
+  /** Tono elegido en el estudio; sin él vale el del propio reproductor. */
+  semitones?: number;
+  /** Un arreglo se escribe en pulsos exactos: su MIDI es el de la partitura. */
+  quantized?: boolean;
 }
 
 export interface PianoHandNote {
@@ -140,21 +145,6 @@ function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds)) return "0:00";
   const total = Math.max(0, Math.round(seconds));
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
-}
-
-function downloadFilename(instrument: string, suffix: string): string {
-  const safeInstrument = instrument.toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
-  return `${safeInstrument || "track"}-${suffix}`;
-}
-
-function triggerDownload(url: string, filename: string) {
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.rel = "noopener";
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
 }
 
 function centerPitch(notes: PianoHandNote[]): number | null {
@@ -314,7 +304,7 @@ export function assignPianoHands(notes: PianoHandNote[]): Map<string, PianoHand>
   return assignments;
 }
 
-export default function PianoKeyboardPlayer({ versionId, instrument, exportsOnly = false }: Props) {
+export default function PianoKeyboardPlayer({ versionId, instrument, exportsOnly = false, semitones, quantized = false }: Props) {
   const playerIdRef = useRef(`${versionId}-keyboard`);
   const eventsRef = useRef<PianoNote[]>([]);
   const instrumentRef = useRef<Smplr | null>(null);
@@ -646,6 +636,8 @@ export default function PianoKeyboardPlayer({ versionId, instrument, exportsOnly
     }
   }
 
+  const exportSemitones = semitones ?? transpose;
+
   async function downloadMidi() {
     setExporting("midi");
     setExportError(null);
@@ -654,12 +646,12 @@ export default function PianoKeyboardPlayer({ versionId, instrument, exportsOnly
         `/v1/score-versions/${versionId}/exports`,
         {
           method: "POST",
-          body: JSON.stringify({ format: "midi", quantized: false }),
+          body: JSON.stringify({ format: "midi", quantized, semitones: exportSemitones }),
         },
         true,
       );
       if (!result.download_url) throw new Error("The MIDI export has no download URL");
-      triggerDownload(result.download_url, downloadFilename(instrument, "transcription.mid"));
+      saveFile(result.download_url, exportFilename(instrument, exportSemitones, "transcription.mid"));
     } catch (caught) {
       setExportError(caught instanceof Error ? caught.message : "Could not download the MIDI file");
     } finally {
@@ -667,91 +659,14 @@ export default function PianoKeyboardPlayer({ versionId, instrument, exportsOnly
     }
   }
 
-  async function downloadScorePdf() {
+  async function downloadPdf() {
     setExporting("pdf");
     setExportError(null);
-    let renderHost: HTMLDivElement | null = null;
-    let score: { clear(): void } | null = null;
     try {
-      const [xml, osmdModule, jspdfModule, svg2pdfModule] = await Promise.all([
-        fetchMusicXml(versionId, false),
-        import("opensheetmusicdisplay"),
-        import("jspdf"),
-        import("svg2pdf.js"),
-      ]);
-      const osmdBundle = osmdModule as unknown as {
-        OpenSheetMusicDisplay?: typeof osmdModule.OpenSheetMusicDisplay;
-        default?: { OpenSheetMusicDisplay?: typeof osmdModule.OpenSheetMusicDisplay };
-      };
-      const OpenSheetMusicDisplay =
-        osmdBundle.OpenSheetMusicDisplay ?? osmdBundle.default?.OpenSheetMusicDisplay;
-      type Svg2Pdf = typeof import("svg2pdf.js").svg2pdf;
-      const svg2pdfBundle = svg2pdfModule as unknown as {
-        svg2pdf?: Svg2Pdf;
-        default?: { svg2pdf?: Svg2Pdf };
-      };
-      const svg2pdf = svg2pdfBundle.svg2pdf ?? svg2pdfBundle.default?.svg2pdf;
-      if (!OpenSheetMusicDisplay || !svg2pdf) {
-        throw new Error("The PDF generator could not be initialized");
-      }
-      renderHost = document.createElement("div");
-      Object.assign(renderHost.style, {
-        position: "fixed",
-        left: "-10000px",
-        top: "0",
-        width: "794px",
-        background: "#ffffff",
-        opacity: "0",
-        pointerEvents: "none",
-      });
-      document.body.appendChild(renderHost);
-
-      const osmd = new OpenSheetMusicDisplay(renderHost, {
-        autoResize: false,
-        backend: "svg",
-        pageFormat: "A4_P",
-        pageBackgroundColor: "#FFFFFF",
-        drawingParameters: "compacttight",
-        drawTitle: true,
-      });
-      score = osmd;
-      await osmd.load(xml);
-      osmd.zoom = 0.78;
-      osmd.render();
-
-      const pages = [...renderHost.querySelectorAll("svg")];
-      if (pages.length === 0) throw new Error("Could not lay out the score for PDF export");
-
-      const pdf = new jspdfModule.jsPDF({
-        orientation: "portrait",
-        unit: "mm",
-        format: "a4",
-        compress: true,
-      });
-      const pageWidth = pdf.internal.pageSize.getWidth();
-      const pageHeight = pdf.internal.pageSize.getHeight();
-      for (let index = 0; index < pages.length; index += 1) {
-        if (index > 0) pdf.addPage("a4", "portrait");
-        const page = pages[index];
-        const viewBox = page.viewBox.baseVal;
-        const sourceWidth = viewBox.width || page.getBoundingClientRect().width;
-        const sourceHeight = viewBox.height || page.getBoundingClientRect().height;
-        const scale = Math.min(pageWidth / sourceWidth, pageHeight / sourceHeight);
-        const width = sourceWidth * scale;
-        const height = sourceHeight * scale;
-        await svg2pdf(page, pdf, {
-          x: (pageWidth - width) / 2,
-          y: (pageHeight - height) / 2,
-          width,
-          height,
-        });
-      }
-      pdf.save(downloadFilename(instrument, "score.pdf"));
+      await downloadScorePdf(versionId, instrument, exportSemitones);
     } catch (caught) {
       setExportError(caught instanceof Error ? caught.message : "Could not generate the PDF");
     } finally {
-      score?.clear();
-      renderHost?.remove();
       setExporting(null);
     }
   }
@@ -779,7 +694,7 @@ export default function PianoKeyboardPlayer({ versionId, instrument, exportsOnly
         className="secondary"
         aria-label={exporting === "pdf" ? "Generating PDF" : "Download score as PDF"}
         title="Download score as PDF"
-        onClick={() => void downloadScorePdf()}
+        onClick={() => void downloadPdf()}
         disabled={exporting !== null}
       >
         <svg viewBox="0 0 24 24" aria-hidden="true">

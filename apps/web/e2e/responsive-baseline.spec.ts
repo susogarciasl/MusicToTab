@@ -72,6 +72,7 @@ async function collectAudit(page: Page): Promise<ResponsiveAudit> {
         const intentionalEllipsis = style.overflowX === "hidden" && style.textOverflow === "ellipsis";
         return (
           !intentionalEllipsis &&
+          !element.classList.contains("sr-only") &&
           htmlElement.clientWidth > 0 &&
           htmlElement.scrollWidth > htmlElement.clientWidth + 2
         );
@@ -156,7 +157,8 @@ test("la lista de proyectos carga sin overflow del documento", async ({ page }) 
 test("el estudio carga el shell adaptativo sin overflow del documento", async ({ page }) => {
   await openFixture(page, `/projects/${PROJECT_ID}`);
   await expect(page.getByRole("heading", { name: project.title })).toBeVisible();
-  await expect(page.getByText("INPUT & PROCESS", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Now I want…" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "I want to change…" })).toBeVisible();
   await expect(page.locator("#studio-tracks-panel")).toHaveCount(1);
   await expect(page.locator("#studio-jobs-panel")).toHaveCount(1);
   await expectNoDocumentOverflow(page);
@@ -172,7 +174,7 @@ test("genera un baseline medido de deuda responsive", async ({ page }, testInfo)
   expect(audit.touchTargetsBelow44.length).toBeLessThanOrEqual(budget.touchTargetsBelow44);
 });
 
-test("usa diálogos propios y fija MuScriptor para la mezcla", async ({ page }, testInfo) => {
+test("usa diálogos propios y no los del navegador", async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== "phone-reference", "Comprobación funcional única");
   const nativeDialogs: string[] = [];
   page.on("dialog", async (dialog) => {
@@ -181,10 +183,10 @@ test("usa diálogos propios y fija MuScriptor para la mezcla", async ({ page }, 
   });
 
   await openFixture(page, `/projects/${PROJECT_ID}`);
-  await page.locator(".workflow-selector label").filter({ hasText: "TRANSCRIBE" }).click();
-
-  await expect(page.getByText("MUSCRIPTOR MEDIUM", { exact: true })).toBeVisible();
-  await expect(page.getByRole("radiogroup", { name: "Transcription type" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Now I want…" }).click();
+  await expect(page.getByRole("dialog", { name: "Now I want…" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 
   await page.goto("/projects");
   await page.getByRole("button", { name: `Delete ${project.title}` }).click();
@@ -245,7 +247,7 @@ test("sincroniza vistas, historial y navegación adaptativa", async ({ page }, t
     await page.screenshot({ path: path.join(phaseDirectory, "phone-audio.png") });
   }
 
-  await page.getByRole("button", { name: /TRANSCRIPTIONS/ }).click();
+  await page.getByRole("button", { name: /^SCORES/ }).click();
   await expect(page).toHaveURL(/\?view=midi$/);
   await expect(page.locator(".midi-studio")).toBeVisible();
   if (testInfo.project.name === "phone-reference") {

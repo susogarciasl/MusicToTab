@@ -7,9 +7,14 @@ Verovio (grabador independiente) y comprobando que produce páginas SVG.
 from xml.etree import ElementTree as ET
 
 import pytest
-from music_schema import Provenance
+from music_schema import MusicalEvent, Provenance
 from notation_engine import BeatGrid, grid_events, quantize_hits, quantize_notes
-from notation_engine.measures import NoteToken, build_measures, tokens_from_events, validate_measures
+from notation_engine.measures import (
+    NoteToken,
+    build_measures,
+    tokens_from_events,
+    validate_measures,
+)
 from notation_engine.musicxml import PartSpec, confidence_color, events_to_musicxml
 
 PROV = Provenance(model="test", model_version="0")
@@ -236,11 +241,12 @@ def test_piano_splits_into_two_hands():
     xml = events_to_musicxml([PartSpec("piano", events)])
     root = ET.fromstring(xml[xml.index("<score") :])
     parts = root.findall("part")
-    assert len(parts) == 2  # mano derecha + mano izquierda
+    assert len(parts) == 1  # un solo instrumento con dos pentagramas unidos por llave
+    assert root.findtext(".//staves") == "2"
     clefs = {c.text for c in root.findall(".//clef/sign")}
     assert clefs == {"G", "F"}  # Sol (derecha) y Fa (izquierda)
-    names = {n.text for n in root.findall(".//part-name")}
-    assert names == {"Piano (mano derecha)", "Piano (mano izquierda)"}
+    staves = {n.findtext("pitch/octave"): n.findtext("staff") for n in root.iter("note")}
+    assert staves["5"] == "1" and staves["2"] == "2"
 
 
 def test_acoustic_piano_always_has_treble_and_bass_staves():
@@ -256,10 +262,10 @@ def test_acoustic_piano_always_has_treble_and_bass_staves():
     root = ET.fromstring(xml[xml.index("<score") :])
     parts = root.findall("part")
 
-    assert len(parts) == 2
-    assert parts[0].find(".//clef/sign").text == "G"
-    assert parts[1].find(".//clef/sign").text == "F"
-    assert parts[1].find(".//rest") is not None  # la mano vacía conserva su pentagrama
+    assert len(parts) == 1
+    assert [c.findtext("sign") for c in parts[0].iter("clef")] == ["G", "F"]
+    left = [n for n in parts[0].iter("note") if n.findtext("staff") == "2"]
+    assert left and all(n.find("rest") is not None for n in left)  # la mano vacía se conserva
 
 
 def test_wellformed_with_lxml():
@@ -286,3 +292,54 @@ def test_verovio_can_render():
     assert tk.getPageCount() >= 1
     svg = tk.renderToSVG(1)
     assert svg.startswith("<") and "svg" in svg[:200]
+
+
+@pytest.mark.parametrize(
+    ("instrument", "pitch", "clef", "lines"),
+    [("electric_bass", 28, "F", 4), ("acoustic_guitar", 40, "G", 6), ("lead_guitar", 64, "G", 6)],
+)
+def test_string_variants_get_their_clef_octave_and_tab(instrument, pitch, clef, lines):
+    from notation_engine.tablature import attach_tablature, config_for
+
+    events = [
+        MusicalEvent(
+            id="n", track_id="t", type="note", time_seconds=0, duration_seconds=0.5,
+            measure=1, beat=1.0, pitch_midi=pitch, notation={"duration_beats": 1.0},
+        )
+    ]  # fmt: skip
+    attach_tablature(events, config_for(instrument))
+    root = ET.fromstring(events_to_musicxml([PartSpec(instrument, events, include_tab=True)]))
+    assert [c.text for c in root.findall(".//clef/sign")] == [clef, "TAB"]
+    assert root.findtext(".//staff-lines") == str(lines)
+    assert root.findtext(".//transpose/octave-change") == "-1"
+    assert root.find(".//fret") is not None
+
+
+@pytest.mark.parametrize("beats", [(1.0,), (4 / 3,), (1.0, 5 / 3), (4 / 3, 5 / 3), (5 / 3,)])
+@pytest.mark.parametrize("instrument", ["guitar", "piano"])
+def test_triplets_with_rests_are_opened_and_closed(beats, instrument):
+    """El silencio también lleva el principio o el final del tresillo."""
+    events = [
+        MusicalEvent(
+            id=f"n{i}", track_id="t", type="note", time_seconds=beat, duration_seconds=0.2,
+            measure=1, beat=beat, pitch_midi=64, notation={"duration_beats": 1 / 3},
+        )
+        for i, beat in enumerate(beats)
+    ]  # fmt: skip
+    root = ET.fromstring(
+        events_to_musicxml([PartSpec(instrument, events, include_tab=instrument == "guitar")])
+    )
+    opened: set[str] = set()
+    seen = 0
+    for note in root.iter("note"):
+        voice = note.findtext("voice")
+        for mark in note.findall("notations/tuplet"):
+            assert note.find("time-modification") is not None
+            assert instrument == "piano" or note.findtext("staff") == "1"  # nunca en la tablatura
+            if mark.get("type") == "start":
+                assert voice not in opened
+                opened.add(voice)
+                seen += 1
+            else:
+                opened.remove(voice)
+    assert seen > 0 and not opened

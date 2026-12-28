@@ -5,6 +5,7 @@ declare module "opensheetmusicdisplay" {
     render(): void;
     clear(): void;
     zoom: number;
+    readonly EngravingRules: { RenderXMeasuresPerLineAkaSystem: number };
     cursor: {
       show(): void;
       hide(): void;

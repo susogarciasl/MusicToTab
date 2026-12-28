@@ -7,8 +7,8 @@ public_port="${PORT:-8222}"
 internal_port="${MTT_MUSCRIPTOR_INTERNAL_PORT:-8223}"
 
 case "$device" in
-  cuda|auto) ;;
-  *) echo "La imagen GPU de MuScriptor requiere cuda o auto: $device" >&2; exit 2 ;;
+  cuda|auto|cpu) ;;
+  *) echo "Dispositivo no admitido para MuScriptor: $device" >&2; exit 2 ;;
 esac
 muscriptor serve \
   --model "$model" \

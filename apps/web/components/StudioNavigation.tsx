@@ -36,7 +36,7 @@ export function StudioNavigation({
         onClick={() => onSelect("prepare")}
       >
         <i aria-hidden="true">⌁</i>
-        <span>Prepare</span>
+        <span>Song</span>
       </button>
       <button
         type="button"

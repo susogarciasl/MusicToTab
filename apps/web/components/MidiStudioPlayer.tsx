@@ -5,10 +5,26 @@ import type { Smplr } from "smplr";
 import { apiFetch } from "../lib/api";
 import { useModalFocusTrap } from "../lib/modal-focus";
 import type { MusicalEvent } from "../lib/score";
+import {
+  barAt,
+  barStart,
+  countIn,
+  lateEntry,
+  toggleTrack as toggleRecording,
+  trackName,
+  type CountIn,
+  type PlayAlongTrack,
+  type Timeline,
+} from "../lib/play-along";
+import { DRUMS, openInstrument, transpose } from "../lib/score-synth";
+import { SongAudio, takeStage, wakeAudio, type AskRendition } from "../lib/song-audio";
+import { NOTES_TEMPO_MIN, RECORDING_TEMPO_MIN, TEMPO_SETTLE_MS } from "../lib/tempo";
+import type { Waveform } from "../lib/waveforms";
 import PianoKeyboardPlayer, {
   assignPianoHands,
   type PianoHand,
 } from "./PianoKeyboardPlayer";
+import TempoControl from "./TempoControl";
 import type { PlayerTrackOption } from "./SelectableTrackPlayer";
 
 type MidiView = "piano_roll" | "tablature" | "drum_kit" | "score";
@@ -29,6 +45,19 @@ interface MidiNote {
 
 interface Props {
   tracks: PlayerTrackOption[];
+  /** Pista que se abre sola: el arreglo recién creado. */
+  initialVersionId?: string | null;
+  silenced?: boolean;
+  /** La grabación: sus pistas se pueden poner de fondo para tocar encima. */
+  recordings?: PlayAlongTrack[];
+  recordingDuration?: number | null;
+  waveforms?: Map<string, Waveform>;
+  freshUrl?: (trackId: string) => Promise<string | null>;
+  askRendition?: AskRendition;
+  onTempoChange?: (tempo: number) => void;
+  onPlayAlong?: (track: PlayerTrackOption, semitones: number) => void;
+  onChangeVersion?: (track: PlayerTrackOption) => void;
+  onMakePiano?: () => void;
   onRenameTrack?: (track: PlayerTrackOption) => Promise<void>;
   onAssignInstrument?: (track: PlayerTrackOption, instrument: string) => Promise<void>;
   onDeleteTrack?: (track: PlayerTrackOption) => Promise<void>;
@@ -39,50 +68,6 @@ const VIEW_LABELS: Record<MidiView, string> = {
   tablature: "Tablature",
   drum_kit: "Drum kit",
   score: "Score",
-};
-
-const SOUNDS: Record<string, string> = {
-  piano: "acoustic_grand_piano",
-  acoustic_piano: "acoustic_grand_piano",
-  electric_piano: "electric_piano_1",
-  guitar: "acoustic_guitar_steel",
-  lead_guitar: "electric_guitar_clean",
-  rhythm_guitar: "acoustic_guitar_steel",
-  acoustic_guitar: "acoustic_guitar_steel",
-  clean_electric_guitar: "electric_guitar_clean",
-  distorted_electric_guitar: "distortion_guitar",
-  bass: "acoustic_bass",
-  acoustic_bass: "acoustic_bass",
-  electric_bass: "electric_bass_finger",
-  voice: "clarinet",
-  vocals: "clarinet",
-  string_ensemble: "string_ensemble_1",
-  synth_strings: "synth_strings_1",
-  brass_section: "brass_section",
-  flutes: "flute",
-  chromatic_percussion: "vibraphone",
-  organ: "church_organ",
-  violin: "violin",
-  viola: "viola",
-  cello: "cello",
-  contrabass: "contrabass",
-  orchestral_harp: "orchestral_harp",
-  timpani: "timpani",
-  orchestra_hit: "orchestra_hit",
-  trumpet: "trumpet",
-  trombone: "trombone",
-  tuba: "tuba",
-  french_horn: "french_horn",
-  soprano_sax: "soprano_sax",
-  alto_sax: "alto_sax",
-  tenor_sax: "tenor_sax",
-  baritone_sax: "baritone_sax",
-  oboe: "oboe",
-  english_horn: "english_horn",
-  bassoon: "bassoon",
-  clarinet: "clarinet",
-  synth_lead: "lead_1_square",
-  synth_pad: "pad_2_warm",
 };
 
 const SIGNIFICANT_MIDI_INSTRUMENTS = [
@@ -138,18 +123,6 @@ function significantMidiInstrumentOptions(currentInstrument: string): MidiInstru
   return options;
 }
 
-const DRUMS: Record<string, { pitch: number; sample: string; label: string }> = {
-  kick: { pitch: 36, sample: "kick", label: "Bass drum" },
-  snare: { pitch: 38, sample: "snare", label: "Snare drum" },
-  hihat_closed: { pitch: 42, sample: "hihat-close", label: "Closed hi-hat" },
-  hihat_open: { pitch: 46, sample: "hihat-open", label: "Open hi-hat" },
-  tom_low: { pitch: 45, sample: "tom-low", label: "Low tom" },
-  tom_mid: { pitch: 47, sample: "mid-tom", label: "Mid tom" },
-  tom_high: { pitch: 50, sample: "tom-hi", label: "High tom" },
-  crash: { pitch: 49, sample: "cymbal", label: "Crash" },
-  ride: { pitch: 51, sample: "cymbal", label: "Ride" },
-};
-
 const NOTE_NAMES = ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"];
 const VISUAL_WINDOW = 9;
 const VISUAL_PAST = 1.4;
@@ -195,10 +168,6 @@ function tablatureFor(note: MidiNote): { string: number; fret: number } {
     if (fret >= 0 && fret <= 24 && fret < best.fret) best = { string: index + 1, fret };
   });
   return best;
-}
-
-function transpose(pitch: number, semitones: number): number {
-  return Math.max(0, Math.min(127, pitch + semitones));
 }
 
 function pianoGeometry(pitch: number): { left: number; width: number; white: boolean } | null {
@@ -502,8 +471,26 @@ function DrumKitVisual({ activeDrums }: { activeDrums: ReadonlySet<string> }) {
   );
 }
 
+/** Un arreglo ya contiene la canción entera: suena solo, no encima de las transcripciones. */
+function initialSelection(tracks: PlayerTrackOption[], opened?: string | null): string[] {
+  if (opened && tracks.some((track) => track.versionId === opened)) return [opened];
+  const transcribed = tracks.filter((track) => !track.isArrangement);
+  return (transcribed.length > 0 ? transcribed : tracks.slice(0, 1)).map((track) => track.versionId);
+}
+
 export default function MidiStudioPlayer({
   tracks,
+  initialVersionId = null,
+  silenced = false,
+  recordings = [],
+  recordingDuration,
+  waveforms,
+  freshUrl,
+  askRendition,
+  onTempoChange,
+  onPlayAlong,
+  onChangeVersion,
+  onMakePiano,
   onRenameTrack,
   onAssignInstrument,
   onDeleteTrack,
@@ -522,16 +509,25 @@ export default function MidiStudioPlayer({
   const lastVisualStateUpdateRef = useRef(0);
   const playbackStartRef = useRef(0);
   const offsetRef = useRef(0);
-  const divisorRef = useRef(1);
+  /** Velocidad elegida, en %, y la que lleva lo que suena: con grabación, el cambio espera a tenerla. */
+  const [tempo, setTempo] = useState(100);
+  const tempoRef = useRef(100);
+  const speedRef = useRef(1);
+  const tempoTimerRef = useRef(0);
+  const [preparing, setPreparing] = useState(false);
   const transposeRef = useRef(0);
   const durationRef = useRef(0);
-  const selectedRef = useRef(new Set(tracks.map((track) => track.versionId)));
+  const selectedRef = useRef(new Set(initialSelection(tracks, initialVersionId)));
   const mutedRef = useRef(new Set<string>());
   const soloRef = useRef(new Set<string>());
   const [selected, setSelected] = useState<Set<string>>(new Set(selectedRef.current));
   const [muted, setMuted] = useState<Set<string>>(new Set());
   const [solo, setSolo] = useState<Set<string>>(new Set());
-  const [focusedId, setFocusedId] = useState(tracks[0]?.versionId ?? "");
+  const [focusedId, setFocusedId] = useState(
+    tracks.find((track) => track.versionId === initialVersionId)?.versionId ??
+      tracks[0]?.versionId ??
+      "",
+  );
   const [views, setViews] = useState<Record<string, MidiView>>(
     Object.fromEntries(tracks.map((track) => [track.versionId, defaultView(track.instrument)])),
   );
@@ -540,7 +536,6 @@ export default function MidiStudioPlayer({
   const [loadingAudio, setLoadingAudio] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [position, setPosition] = useState(0);
-  const [speedDivisor, setSpeedDivisor] = useState(1);
   const [semitones, setSemitones] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -550,6 +545,23 @@ export default function MidiStudioPlayer({
   const [trackActionBusy, setTrackActionBusy] = useState(false);
   const trackSheetRef = useModalFocusTrap<HTMLDivElement>(trackMenuOpen, () => setTrackMenuOpen(false));
   const reducedMotionRef = useRef(false);
+
+  // Con qué se toca: las notas sintetizadas, pistas de la grabación, o las dos cosas.
+  const songRef = useRef<SongAudio | null>(null);
+  const [backing, setBacking] = useState<Map<string, number>>(new Map());
+  const backingRef = useRef(backing);
+  const [notesOn, setNotesOn] = useState(true);
+  const notesOnRef = useRef(true);
+  /** Lo que suena ahora lleva el reloj de la grabación. */
+  const withRecordingRef = useRef(false);
+  const leadRef = useRef<CountIn | null>(null);
+  const [count, setCount] = useState<number | null>(null);
+  const [timeline, setTimeline] = useState<Timeline | null>(null);
+  const [heardFrom, setHeardFrom] = useState(0);
+  const recordingsRef = useRef(recordings);
+  recordingsRef.current = recordings;
+  const freshUrlRef = useRef(freshUrl);
+  freshUrlRef.current = freshUrl;
 
   useEffect(() => {
     const preference = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -635,8 +647,12 @@ export default function MidiStudioPlayer({
     [eventsByTrack, selected],
   );
   const duration = useMemo(
-    () => Math.max(0, ...selectedNotes.map((note) => note.start + note.duration)),
-    [selectedNotes],
+    () =>
+      Math.max(
+        backing.size > 0 ? (recordingDuration ?? 0) : 0,
+        ...selectedNotes.map((note) => note.start + note.duration),
+      ),
+    [backing, recordingDuration, selectedNotes],
   );
 
   useEffect(() => {
@@ -659,6 +675,9 @@ export default function MidiStudioPlayer({
       window.cancelAnimationFrame(animationRef.current);
       animationRef.current = null;
     }
+    songRef.current?.stop();
+    leadRef.current = null;
+    setCount(null);
     const now = contextRef.current?.currentTime;
     scheduledRef.current.forEach((stop) => {
       try {
@@ -683,6 +702,7 @@ export default function MidiStudioPlayer({
         window.clearTimeout(restartTimerRef.current);
         restartTimerRef.current = null;
       }
+      window.clearTimeout(tempoTimerRef.current);
       cancelAudio();
       instrumentsRef.current.forEach((instrument) => instrument.dispose());
       instrumentReadyRef.current.clear();
@@ -692,11 +712,16 @@ export default function MidiStudioPlayer({
   );
 
   function sourcePosition(): number {
+    if (playingRef.current && withRecordingRef.current && songRef.current) {
+      // Durante la entrada aún no se ha pasado de donde se empieza.
+      if (leadRef.current) return leadRef.current.end;
+      return Math.max(0, Math.min(durationRef.current, songRef.current.position));
+    }
     const context = contextRef.current;
     if (!context || !playingRef.current) return offsetRef.current;
     return Math.min(
       durationRef.current,
-      offsetRef.current + Math.max(0, context.currentTime - playbackStartRef.current) / divisorRef.current,
+      offsetRef.current + Math.max(0, context.currentTime - playbackStartRef.current) * speedRef.current,
     );
   }
 
@@ -712,11 +737,20 @@ export default function MidiStudioPlayer({
 
   const animate = useCallback(() => {
     const context = contextRef.current;
-    if (!context) return;
+    const song = withRecordingRef.current ? songRef.current : null;
+    if (!song && !context) return;
     const current = Math.min(
       durationRef.current,
-      offsetRef.current + Math.max(0, context.currentTime - playbackStartRef.current) / divisorRef.current,
+      song
+        ? song.position
+        : offsetRef.current + Math.max(0, context!.currentTime - playbackStartRef.current) * speedRef.current,
     );
+    const lead = leadRef.current;
+    if (lead) {
+      const passed = lead.clicks.filter((click) => click.time <= current + 0.01);
+      setCount(current < lead.end ? (passed[passed.length - 1]?.label ?? null) : null);
+      if (current >= lead.end) leadRef.current = null;
+    }
     const visualDelta = current - pianoVisualBaseRef.current;
     if (pianoNotesLayerRef.current) {
       pianoNotesLayerRef.current.style.transform = `translate3d(0, ${(visualDelta / PIANO_LOOKAHEAD) * 100}%, 0)`;
@@ -750,14 +784,7 @@ export default function MidiStudioPlayer({
         const smplr = await import("smplr");
         for (const track of missing) {
           if (instrumentsRef.current.has(track.versionId)) continue;
-          const instrument =
-            track.instrument === "drums"
-              ? smplr.DrumMachine(context, { instrument: "TR-808", volume: 88 })
-              : smplr.Soundfont(context, {
-                  instrument: SOUNDS[track.instrument] ?? "acoustic_grand_piano",
-                  kit: "FluidR3_GM",
-                  volume: 88,
-                });
+          const instrument = openInstrument(smplr, context, track.instrument);
           instrumentsRef.current.set(track.versionId, instrument);
           let ready: Promise<void>;
           ready = Promise.resolve(instrument.ready)
@@ -791,10 +818,10 @@ export default function MidiStudioPlayer({
   function schedule(note: MidiNote, instrument: Smplr, startAt: number, offset: number) {
     const end = note.start + note.duration;
     if (end <= offset) return;
-    const time = startAt + Math.max(0, note.start - offset) * divisorRef.current;
+    const time = startAt + Math.max(0, note.start - offset) / speedRef.current;
     const durationSeconds = Math.max(
       0.05,
-      (end - Math.max(offset, note.start)) * divisorRef.current,
+      (end - Math.max(offset, note.start)) / speedRef.current,
     );
     const stop = instrument.start({
       note: note.drumSample ?? transpose(note.pitch, transposeRef.current),
@@ -805,7 +832,8 @@ export default function MidiStudioPlayer({
     scheduledRef.current.push(stop);
   }
 
-  async function play() {
+  /** Con la grabación de fondo se marca antes un compás, salvo que ya estuviera sonando. */
+  async function play(counted = true) {
     if (restartTimerRef.current !== null) {
       window.clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
@@ -814,30 +842,63 @@ export default function MidiStudioPlayer({
     playbackGenerationRef.current = generation;
     playbackIntentRef.current = true;
     setError(null);
-    const audible = audibleTrackIds();
-    if (audible.size === 0) {
+    const recorded = backingRef.current.size > 0 ? songRef.current : null;
+    const audible = notesOnRef.current ? audibleTrackIds() : new Set<string>();
+    if (audible.size === 0 && !recorded) {
       playbackIntentRef.current = false;
       playingRef.current = false;
       setPlaying(false);
       setError("Select at least one audible MIDI track.");
       return;
     }
+    takeStage(giveWayRef.current);
     try {
+      // Las dos salidas se abren dentro del toque: después, iPad ya no deja.
+      const waking = recorded ? wakeAudio() : null;
+      waking?.catch(() => undefined);
       let context = contextRef.current;
       if (!context || context.state === "closed") {
         context = new AudioContext();
         contextRef.current = context;
       }
-      await context.resume();
+      const resuming = context.resume();
+      if (audible.size > 0) await resuming;
+      else resuming.catch(() => undefined);
       if (generation !== playbackGenerationRef.current) return;
-      await ensureInstruments(context);
+      if (audible.size > 0) await ensureInstruments(context);
+      await waking;
       if (generation !== playbackGenerationRef.current) return;
       if (offsetRef.current >= durationRef.current - 0.01) {
         offsetRef.current = 0;
         setPosition(0);
       }
       cancelAudio();
-      playbackStartRef.current = context.currentTime + 0.18;
+      speedRef.current = tempoRef.current / 100;
+      withRecordingRef.current = recorded !== null;
+      if (recorded) {
+        // Su propio tono si la versión está transportada, y el elegido aquí.
+        void recorded.setRendition({
+          semitones: songSemitonesRef.current + transposeRef.current,
+          tempo: tempoRef.current,
+        });
+        recorded.setMix(backingRef.current);
+        let lead: CountIn | null = null;
+        if (counted && timeline) {
+          lead = countIn(timeline, barAt(timeline, offsetRef.current + 0.01));
+          offsetRef.current = Math.max(0, lead.end);
+        }
+        setLoadingAudio(true);
+        const started = await recorded.play({ from: offsetRef.current, lead: lead ?? undefined });
+        setLoadingAudio(false);
+        if (generation !== playbackGenerationRef.current || !started) return;
+        leadRef.current = lead;
+        if (timeline) setHeardFrom(barAt(timeline, offsetRef.current + 0.01));
+        // Las notas van con el reloj de su salida, puesto en hora con el de la grabación.
+        playbackStartRef.current = 
+          context.currentTime + (offsetRef.current - recorded.clock) / speedRef.current;
+      } else {
+        playbackStartRef.current = context.currentTime + 0.18;
+      }
       const notesToPlay = [...audible]
         .flatMap((id) => eventsByTrack[id] ?? [])
         .sort(
@@ -880,6 +941,15 @@ export default function MidiStudioPlayer({
     setPlaying(false);
   }
 
+  const pauseRef = useRef(pause);
+  pauseRef.current = pause;
+  const giveWayRef = useRef(() => {
+    if (playbackIntentRef.current) pauseRef.current();
+  });
+  useEffect(() => {
+    if (silenced && playbackIntentRef.current) pauseRef.current();
+  }, [silenced]);
+
   function stop() {
     pause();
     offsetRef.current = 0;
@@ -905,7 +975,7 @@ export default function MidiStudioPlayer({
     if (resume) queuePlaybackRestart();
   }
 
-  function changePlayback(nextDivisor: number, nextTranspose: number) {
+  function changePlayback(nextTranspose: number) {
     const resume = playbackIntentRef.current;
     const current = sourcePosition();
     playbackGenerationRef.current += 1;
@@ -913,9 +983,7 @@ export default function MidiStudioPlayer({
     cancelAudio();
     offsetRef.current = current;
     setPosition(current);
-    divisorRef.current = nextDivisor;
     transposeRef.current = nextTranspose;
-    setSpeedDivisor(nextDivisor);
     setSemitones(nextTranspose);
     setPlaying(false);
     playbackIntentRef.current = resume;
@@ -966,9 +1034,134 @@ export default function MidiStudioPlayer({
     if (restartTimerRef.current !== null) window.clearTimeout(restartTimerRef.current);
     restartTimerRef.current = window.setTimeout(() => {
       restartTimerRef.current = null;
-      void play();
-    }, 0);
+      void play(false);
+    }, backingRef.current.size > 0 ? 140 : 0);
   }
+
+  const recordingSignature = recordings.map((track) => track.id).join("|");
+  useEffect(() => {
+    const valid = new Set(recordingSignature.split("|"));
+    const kept = new Map([...backingRef.current].filter(([id]) => valid.has(id)));
+    if (kept.size !== backingRef.current.size) {
+      backingRef.current = kept;
+      setBacking(kept);
+    }
+    const song = new SongAudio(recordingsRef.current, {
+      freshUrl: async (id) => (await freshUrlRef.current?.(id)) ?? null,
+      askRendition,
+      onPreparing: setPreparing,
+      onInterrupted: () => pauseRef.current(),
+      onError: (caught) => setError(caught.message),
+    });
+    songRef.current = song;
+    return () => {
+      if (playbackIntentRef.current && withRecordingRef.current) pauseRef.current();
+      song.close();
+      songRef.current = null;
+    };
+  }, [askRendition, recordingSignature]);
+
+  const focusedVersion = tracks.find((track) => track.versionId === focusedId)?.versionId ?? tracks[0]?.versionId;
+  const songSemitones = timeline?.semitones ?? 0;
+  const songSemitonesRef = useRef(songSemitones);
+  useEffect(() => {
+    if (!focusedVersion) return;
+    let cancelled = false;
+    apiFetch<Timeline>(`/v1/score-versions/${focusedVersion}/timeline`, {}, true)
+      .then((loaded) => {
+        if (!cancelled) setTimeline(loaded);
+      })
+      .catch(() => undefined); // Sin compases se toca igual, sin la entrada.
+    return () => {
+      cancelled = true;
+    };
+  }, [focusedVersion]);
+
+  /** Sigue por donde iba con lo que se acaba de elegir. */
+  function carryOn() {
+    if (!playbackIntentRef.current) return;
+    const current = sourcePosition();
+    playbackGenerationRef.current += 1;
+    playingRef.current = false;
+    cancelAudio();
+    offsetRef.current = current;
+    queuePlaybackRestart();
+  }
+  const carryOnRef = useRef(carryOn);
+  carryOnRef.current = carryOn;
+  useEffect(() => {
+    if (songSemitonesRef.current === songSemitones) return;
+    songSemitonesRef.current = songSemitones;
+    if (withRecordingRef.current) carryOnRef.current();
+  }, [songSemitones]);
+
+  function keepTempo(next: number) {
+    tempoRef.current = next;
+    setTempo(next);
+    onTempoChange?.(next);
+  }
+
+  function changeTempo(next: number) {
+    keepTempo(next);
+    window.clearTimeout(tempoTimerRef.current);
+    if (backingRef.current.size === 0) carryOn();
+    else tempoTimerRef.current = window.setTimeout(() => void applyTempoRef.current(), TEMPO_SETTLE_MS);
+  }
+
+  /** Sigue como estaba hasta tener la grabación a la velocidad nueva; entonces cambia todo a la vez. */
+  async function applyTempo() {
+    const song = songRef.current;
+    const wanted = tempoRef.current;
+    if (!song || backingRef.current.size === 0) return;
+    const change = { semitones: songSemitonesRef.current + transposeRef.current, tempo: wanted };
+    try {
+      if (!playbackIntentRef.current) {
+        song.setMix(backingRef.current);
+        await song.setRendition(change);
+        song.prepare();
+      } else if (await song.ready(change)) {
+        carryOnRef.current();
+      }
+    } catch (caught) {
+      if (songRef.current !== song || tempoRef.current !== wanted) return;
+      if (playbackIntentRef.current) pause();
+      setError(caught instanceof Error ? caught.message : "Could not change the tempo");
+    }
+  }
+  const applyTempoRef = useRef(applyTempo);
+  applyTempoRef.current = applyTempo;
+
+  function changeNotes(on: boolean) {
+    if (notesOnRef.current === on) return;
+    notesOnRef.current = on;
+    setNotesOn(on);
+    if (on || backingRef.current.size > 0) carryOn();
+    else if (playbackIntentRef.current) pause();
+  }
+
+  function chooseRecording(track: PlayAlongTrack) {
+    const before = backingRef.current.size > 0;
+    const next = toggleRecording(backingRef.current, recordings, track);
+    backingRef.current = next;
+    setBacking(next);
+    if (timeline) setHeardFrom(barAt(timeline, sourcePosition() + 0.01));
+    if (before && next.size > 0) {
+      songRef.current?.setMix(next);
+      return;
+    }
+    // Al poner la grabación calla el sintetizador: tu parte la tocas tú. Al quitarla, vuelve.
+    notesOnRef.current = next.size === 0;
+    setNotesOn(notesOnRef.current);
+    if (next.size > 0 && tempoRef.current < RECORDING_TEMPO_MIN) keepTempo(RECORDING_TEMPO_MIN);
+    carryOn();
+  }
+
+  const positionBar = timeline ? barAt(timeline, position + 0.01) : 0;
+  useEffect(() => {
+    if (!playing) setHeardFrom(positionBar);
+  }, [playing, positionBar]);
+  const entry =
+    notesOn || !timeline ? null : lateEntry(timeline, waveforms, recordings, backing, Math.min(heardFrom, timeline.bars.length - 1));
 
   const focusedTrack = useMemo(
     () => tracks.find((track) => track.versionId === focusedId) ?? tracks[0],
@@ -1040,13 +1233,13 @@ export default function MidiStudioPlayer({
     return `, active with the ${hands.has("left") ? "left" : "right"} hand`;
   }
 
-  if (tracks.length === 0) return <div className="studio-empty">There are no MIDI tracks yet.</div>;
+  if (tracks.length === 0) return <div className="studio-empty">There are no scores yet.</div>;
 
   return (
     <div className={`midi-studio ${performanceMode ? "is-performance" : ""}`}>
       <div className="transport-bar midi-transport">
         <div className="midi-transport-primary">
-          <button className="transport-main" type="button" onClick={playing ? pause : play} disabled={loadingEvents || loadingAudio} aria-label={playing ? "Pause MIDI" : "Play MIDI"}>
+          <button className="transport-main" type="button" onClick={playing ? pause : () => void play()} disabled={loadingEvents || loadingAudio} aria-label={playing ? "Pause MIDI" : "Play MIDI"}>
             {playing ? "❚❚" : "▶"}
           </button>
           <button className="transport-icon" type="button" onClick={stop} aria-label="Stop MIDI and return to the beginning">■</button>
@@ -1065,16 +1258,49 @@ export default function MidiStudioPlayer({
           <button type="button" className="midi-settings-toggle" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)}>Settings</button>
         </div>
         <div className={`midi-transport-settings ${settingsOpen ? "is-open" : ""}`}>
-          <label className="transport-select"><span>Speed</span>
-            <select aria-label="MIDI speed" value={speedDivisor} onChange={(event) => changePlayback(Number(event.target.value), semitones)}>
-              {[1, 2, 3, 4, 5].map((value) => <option key={value} value={value}>{value === 1 ? "1×" : `÷${value}`}</option>)}
-            </select>
-          </label>
           <label className="transport-tone"><span>Pitch</span>
-            <input aria-label="MIDI pitch shift in semitones" type="range" min={-6} max={6} value={semitones} onChange={(event) => changePlayback(speedDivisor, Number(event.target.value))} />
+            <input aria-label="MIDI pitch shift in semitones" type="range" min={-6} max={6} value={semitones} onChange={(event) => changePlayback(Number(event.target.value))} />
             <output>{semitones > 0 ? `+${semitones}` : semitones}</output>
           </label>
         </div>
+      </div>
+
+      <div className="midi-backing">
+        <TempoControl
+          tempo={tempo}
+          min={backing.size > 0 ? RECORDING_TEMPO_MIN : NOTES_TEMPO_MIN}
+          timeline={timeline}
+          onChange={changeTempo}
+        />
+        {recordings.length > 0 && <>
+          <span>Play with</span>
+          <div className="play-along-tracks" role="group" aria-label="What you hear">
+            <button type="button" aria-pressed={notesOn} className={notesOn ? "is-on" : ""} onClick={() => changeNotes(!notesOn)}>
+              ♪ Synth notes
+            </button>
+            {recordings.map((track) => (
+              <button
+                key={track.id}
+                type="button"
+                aria-pressed={backing.has(track.id)}
+                className={backing.has(track.id) ? "is-on" : ""}
+                onClick={() => chooseRecording(track)}
+              >
+                <i style={{ background: track.color }} />
+                {trackName(track)}
+              </button>
+            ))}
+          </div>
+          {preparing && (
+            <p className="is-preparing" role="status">Preparing the recording {tempo === 100 ? "in this key" : "at this tempo"}. It only takes a while the first time.</p>
+          )}
+          {timeline && entry && positionBar < entry.bar && (
+            <p role="status">
+              <span>{entry.text}</span>
+              <button type="button" onClick={() => seek(barStart(timeline.bars[entry.bar]))}>Go to bar {entry.bar + 1}</button>
+            </p>
+          )}
+        </>}
       </div>
 
       <div className="midi-workbench">
@@ -1086,7 +1312,7 @@ export default function MidiStudioPlayer({
               className={`midi-rack-track ${focusedTrack?.versionId === track.versionId ? "is-focused" : ""}`}
               onClick={() => setFocusedId(track.versionId)}
             >
-              <div className="midi-rack-identity"><strong>{track.label}</strong><small>rev {track.revision} · {track.nEvents} evt</small></div>
+              <div className="midi-rack-identity"><strong>{track.label}</strong><small>{track.nEvents} notes</small></div>
               <MidiTrackStateControls
                 label={track.label}
                 color={`hsl(${(index * 67 + 174) % 360} 72% 55%)`}
@@ -1128,8 +1354,17 @@ export default function MidiStudioPlayer({
         </div>
 
         <section className="midi-visual-stage">
+          {count !== null && <b className="midi-count" aria-hidden="true">{count}</b>}
           <header>
             <div><span>{focusedTrack?.label}</span><strong>{VIEW_LABELS[focusedView]}</strong></div>
+            {focusedTrack && (
+              <div className="midi-shortcuts">
+                {onPlayAlong && <button type="button" className="is-main" onClick={() => onPlayAlong(focusedTrack, semitones)}>▶ Play along</button>}
+                {focusedTrack.isArrangement
+                  ? onChangeVersion && <button type="button" onClick={() => onChangeVersion(focusedTrack)}>Change</button>
+                  : onMakePiano && <button type="button" onClick={onMakePiano}>Piano version</button>}
+              </div>
+            )}
             {trackMenuOpen && <button type="button" className="midi-actions-scrim" aria-label="Close MIDI options" onClick={() => setTrackMenuOpen(false)} />}
             <div className={`midi-focused-actions ${trackMenuOpen ? "is-open" : ""}`}>
               <button type="button" className="midi-track-options-button" aria-expanded={trackMenuOpen} onClick={() => setTrackMenuOpen((open) => !open)}>Options</button>
@@ -1197,12 +1432,12 @@ export default function MidiStudioPlayer({
                     </button>
                   </div>
                 )}
-                {focusedTrack && <PianoKeyboardPlayer versionId={focusedTrack.versionId} instrument={focusedTrack.instrument} exportsOnly />}
+                {focusedTrack && <PianoKeyboardPlayer versionId={focusedTrack.versionId} instrument={focusedTrack.instrument} semitones={semitones} quantized={focusedTrack.isArrangement} exportsOnly />}
               </div>
             </div>
           </header>
           {loadingEvents ? (
-            <div className="studio-empty">Loading MIDI events…</div>
+            <div className="studio-empty">Loading the notes…</div>
           ) : focusedView === "piano_roll" ? (
             <div className="studio-vertical-piano">
               <div className="studio-piano-hand-legend" aria-label="Hand colors">
@@ -1301,7 +1536,7 @@ export default function MidiStudioPlayer({
           )}
           <footer>
             <span>{active.length ? active.map((note) => note.drumClass ? DRUMS[note.drumClass]?.label : midiName(transpose(note.pitch, semitones))).join(" · ") : "—"}</span>
-            <small>{loadingAudio ? "Loading sampled instruments…" : `${selectedNotes.length} events in the MIDI mix`}</small>
+            <small>{loadingAudio ? "Loading sampled instruments…" : `${selectedNotes.length} notes in the mix`}</small>
           </footer>
         </section>
       </div>

@@ -50,6 +50,16 @@ def written_duration(beats: float) -> tuple[WrittenDuration, int]:
     return best[0], best[1]
 
 
+def bar_beats(numerator: int, denominator: int) -> int:
+    """Negras que caben en un compás: las posiciones se cuentan siempre en negras."""
+    return max(1, round(numerator * 4 / denominator))
+
+
+def is_compound(numerator: int, denominator: int) -> bool:
+    """6/8 y familia: el pulso es la negra con puntillo y se divide en tres corcheas."""
+    return denominator == 8 and numerator % 3 == 0
+
+
 @dataclass
 class BeatGrid:
     beats: list[float]
@@ -59,6 +69,8 @@ class BeatGrid:
     denominator: int = 4
 
     def __post_init__(self) -> None:
+        self.bar = bar_beats(self.numerator, self.denominator)
+        self.compound = is_compound(self.numerator, self.denominator)
         self.beats = sorted(float(b) for b in self.beats)
         if len(self.beats) < 2:
             # Rejilla sintética a partir del tempo cuando el tracking no ha dado pulsos.
@@ -74,7 +86,7 @@ class BeatGrid:
         # el segundo cero; el tiempo absoluto original de cada nota se conserva.
         downbeats = sorted(float(d) for d in self.downbeats)
         if downbeats:
-            measure_period = self.beat_period * self.numerator
+            measure_period = self.beat_period * self.bar
             missing_measures = math.ceil(max(0.0, downbeats[0]) / measure_period)
             if missing_measures:
                 first = downbeats[0]
@@ -114,6 +126,8 @@ class BeatGrid:
         self, position: float, subdivisions: tuple[int, ...] = (4, 3)
     ) -> tuple[float, float]:
         """Devuelve (posición cuantizada, paso usado en pulsos)."""
+        if self.compound:  # sus tríos de corcheas ya caen en mitades de negra
+            subdivisions = tuple(s for s in subdivisions if s % 3) or (4,)
         best_pos, best_step, best_err = position, 1.0 / subdivisions[0], float("inf")
         for s in subdivisions:
             candidate = round(position * s) / s
@@ -126,15 +140,22 @@ class BeatGrid:
         """(compás 1-based, pulso dentro del compás 1-based). Compás 0 = anacrusa."""
         starts = self.measure_starts
         if position < starts[0]:
-            return 0, position - (starts[0] - self.numerator) + 1
+            return 0, position - (starts[0] - self.bar) + 1
         k = bisect.bisect_right(starts, position) - 1
         offset = position - starts[k]
         measure = k + 1
-        if k == len(starts) - 1 and offset >= self.numerator:
-            extra = int(offset // self.numerator)
+        if k == len(starts) - 1 and offset >= self.bar:
+            extra = int(offset // self.bar)
             measure += extra
-            offset -= extra * self.numerator
+            offset -= extra * self.bar
         return measure, offset + 1
+
+    def pulse_grid(self) -> "BeatGrid":
+        """La misma canción contada en negras con puntillo, dos por compás de 6/8."""
+        first = self.measure_starts[0]
+        count = int((len(self.beats) - 1 - first) / 1.5) + 1
+        pulses = [self.position_to_seconds(first + 1.5 * k) for k in range(count)]
+        return BeatGrid(pulses, pulses[::2], self.tempo_bpm / 1.5, 2, 4)
 
     def seconds_to_beats(self, seconds: float) -> float:
         return seconds / self.beat_period

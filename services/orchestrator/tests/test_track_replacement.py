@@ -60,9 +60,10 @@ async def test_publish_replaces_only_matching_detected_instrument(tmp_path):
         session.add_all([job, piano, guitar])
         await session.flush()
 
-        old_piano = ScoreVersion(track_id=piano.id, revision=1)
+        oldest_piano = ScoreVersion(track_id=piano.id, revision=1)
+        old_piano = ScoreVersion(track_id=piano.id, revision=2)
         guitar_version = ScoreVersion(track_id=guitar.id, revision=1)
-        session.add_all([old_piano, guitar_version])
+        session.add_all([oldest_piano, old_piano, guitar_version])
         await session.flush()
         session.add_all(
             [
@@ -89,9 +90,16 @@ async def test_publish_replaces_only_matching_detected_instrument(tmp_path):
             ]
         )
         old_key = f"projects/{project.id}/jobs/old/exports/piano.mid"
+        oldest_key = f"projects/{project.id}/jobs/oldest/exports/piano.mid"
         old_combined_key = f"projects/{project.id}/jobs/old/exports/all.mid"
         session.add_all(
             [
+                Export(
+                    project_id=project.id,
+                    score_version_id=oldest_piano.id,
+                    format="midi",
+                    uri=oldest_key,
+                ),
                 Export(
                     project_id=project.id,
                     score_version_id=old_piano.id,
@@ -124,7 +132,7 @@ async def test_publish_replaces_only_matching_detected_instrument(tmp_path):
         current = ScoreVersion(
             track_id=piano.id,
             parent_id=old_piano.id,
-            revision=2,
+            revision=3,
             parameters={"tempo_bpm": 120, "numerator": 4, "denominator": 4},
             job_id=job.id,
         )
@@ -143,6 +151,7 @@ async def test_publish_replaces_only_matching_detected_instrument(tmp_path):
             )
         )
         await session.flush()
+        await storage.put_bytes(oldest_key, b"oldest")
         await storage.put_bytes(old_key, b"old")
         await storage.put_bytes(old_combined_key, b"old-all")
         ctx.results = {
@@ -154,7 +163,7 @@ async def test_publish_replaces_only_matching_detected_instrument(tmp_path):
                     "electric_piano": {
                         "track_id": str(piano.id),
                         "score_version_id": str(current.id),
-                        "revision": 2,
+                        "revision": 3,
                         "n_events": 1,
                     }
                 },
@@ -166,15 +175,18 @@ async def test_publish_replaces_only_matching_detected_instrument(tmp_path):
 
         assert "electric_piano" in result["exports"]
         assert "all" in result["exports"]
-        assert await session.get(ScoreVersion, old_piano.id) is None
+        # La anterior se queda para poder volver a ella; las de antes, no.
+        assert await session.get(ScoreVersion, oldest_piano.id) is None
+        assert await session.get(ScoreVersion, old_piano.id) is not None
         assert await session.get(ScoreVersion, current.id) is not None
         assert await session.get(ScoreVersion, guitar_version.id) is not None
-        assert current.parent_id is None
-        assert await storage.head(old_key) is None
+        assert current.parent_id == old_piano.id
+        assert await storage.head(old_key) is not None
+        assert await storage.head(oldest_key) is None
         assert await storage.head(old_combined_key) is None
         version_count = await session.scalar(
             select(func.count()).select_from(ScoreVersion).where(ScoreVersion.track_id == piano.id)
         )
-        assert version_count == 1
+        assert version_count == 2
 
     await engine.dispose()

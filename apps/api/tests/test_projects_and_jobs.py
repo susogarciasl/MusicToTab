@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import uuid
@@ -173,6 +174,112 @@ async def test_separation_is_a_two_stage_job_and_exports_stem_mp3(
     assert sf.info(io.BytesIO(mp3)).format == "MP3"
 
 
+async def test_waveform_says_when_a_track_sounds(client: AsyncClient, auth_headers, storage):
+    pid = await _create_project(client, auth_headers)
+    asset_id = await _upload_ready_asset(client, auth_headers, pid, storage)
+    sm = create_sessionmaker(client._transport.app.state.engine)  # type: ignore[attr-defined]
+    song = np.concatenate([np.zeros(16_000), 0.5 * np.ones(8_100)]).astype(np.float32)
+    buffer = io.BytesIO()
+    sf.write(buffer, np.stack([song, song], axis=1), 8_000, format="WAV")
+    async with sm() as session:
+        stem = AudioAsset(
+            project_id=uuid.UUID(pid),
+            kind="stem",
+            uri=f"projects/{pid}/assets/drums.wav",
+            status="ready",
+            stem_name="drums",
+            parent_asset_id=uuid.UUID(asset_id),
+        )
+        session.add(stem)
+        await session.commit()
+        stem_id, stem_key = str(stem.id), stem.uri
+    await storage.put_bytes(stem_key, buffer.getvalue(), "audio/wav")
+    url = f"/v1/projects/{pid}/assets/{stem_id}/waveform"
+    first = await client.get(url, headers=auth_headers)
+    assert first.status_code == 200, first.text
+    assert first.json() == {"step_seconds": 0.25, "levels": [-90] * 8 + [-6] * 5}
+
+    # Queda guardada, y se va con la pista.
+    await storage.put_bytes(stem_key, b"", "audio/wav")
+    assert (await client.get(url, headers=auth_headers)).json() == first.json()
+    deleted = await client.delete(f"/v1/projects/{pid}/assets/{stem_id}", headers=auth_headers)
+    assert deleted.status_code == 204
+    assert (await client.get(url, headers=auth_headers)).status_code == 404
+    assert await storage.delete_prefix(f"projects/{pid}/waveforms/") == 0
+    # El original también, y con lo que no se puede leer no se inventa nada.
+    original = f"/v1/projects/{pid}/assets/{asset_id}/waveform"
+    assert (await client.get(original, headers=auth_headers)).status_code in (200, 422)
+    missing = f"/v1/projects/{pid}/assets/{uuid.uuid4()}/waveform"
+    assert (await client.get(missing, headers=auth_headers)).status_code == 404
+
+
+async def test_tracks_are_prepared_in_another_key_and_tempo(
+    client: AsyncClient, auth_headers, storage
+):
+    pid = await _create_project(client, auth_headers)
+    original_id = await _upload_ready_asset(client, auth_headers, pid, storage)
+    sm = create_sessionmaker(client._transport.app.state.engine)  # type: ignore[attr-defined]
+    ids: dict[str, str] = {}
+    async with sm() as session:
+        for name in ("piano", "drums"):
+            stem = AudioAsset(
+                project_id=uuid.UUID(pid),
+                kind="stem",
+                uri=f"projects/{pid}/assets/{name}.wav",
+                status="ready",
+                stem_name=name,
+                parent_asset_id=uuid.UUID(original_id),
+            )
+            session.add(stem)
+            await session.flush()
+            ids[name] = str(stem.id)
+            await storage.put_bytes(stem.uri, _wav_bytes(3.0, 44_100), "audio/wav")
+        await session.commit()
+
+    async def ask(name: str, semitones: int, tempo: int = 100) -> str:
+        answer = await client.post(
+            f"/v1/projects/{pid}/assets/{ids[name]}/renditions",
+            json={"semitones": semitones, "tempo_percent": tempo},
+            headers=auth_headers,
+        )
+        assert answer.status_code == 200, answer.text
+        return answer.json()["download_url"].removeprefix("local://")
+
+    # A la vez, como las pide la web: se hace una sola vez.
+    first, second = await asyncio.gather(ask("piano", -2), ask("piano", -2))
+    assert first == second
+    audio, rate = sf.read(io.BytesIO(await storage.get_bytes(first)))
+    assert (rate, len(audio)) == (44_100, 3 * 44_100)
+    spectrum = np.abs(np.fft.rfft(audio if audio.ndim == 1 else audio[:, 0]))
+    heard = np.argmax(spectrum) * rate / len(audio)
+    assert heard == pytest.approx(110 * 2 ** (-2 / 12), abs=1.5)
+
+    # La batería, y todo sin cambio de tono, es la pista de siempre.
+    assert await ask("drums", -2) == f"projects/{pid}/assets/drums.wav"
+    assert await ask("piano", 0) == f"projects/{pid}/assets/piano.wav"
+
+    # Más despacio dura más y suena en el mismo tono; la batería también se frena.
+    half = await ask("piano", 0, 50)
+    slow, rate = sf.read(io.BytesIO(await storage.get_bytes(half)))
+    assert len(slow) == 6 * 44_100
+    spectrum = np.abs(np.fft.rfft(slow if slow.ndim == 1 else slow[:, 0]))
+    assert np.argmax(spectrum) * rate / len(slow) == pytest.approx(110, abs=1)
+    assert await ask("drums", -2, 50) == await ask("drums", 0, 50)
+
+    # Se guardan las tres últimas.
+    await ask("piano", -2)
+    third = await ask("piano", 1)
+    await ask("piano", -2)
+    fourth = await ask("piano", 3)
+    assert await storage.head(half) is None
+    for kept in (first, third, fourth):
+        assert await storage.head(kept) is not None
+
+    url = f"/v1/projects/{pid}/assets/{ids['piano']}"
+    assert (await client.delete(url, headers=auth_headers)).status_code == 204
+    assert await storage.delete_prefix(f"projects/{pid}/renditions/{ids['piano']}/") == 0
+
+
 async def test_guitar_stem_can_be_split_into_lead_and_rhythm_job(
     client: AsyncClient, auth_headers, storage, fake_pool, test_settings
 ):
@@ -338,10 +445,30 @@ async def test_exports_selected_stems_with_their_mix_volumes(
 
     invalid = await client.post(
         f"/v1/projects/{pid}/exports/audio-mix/mp3",
-        json={"tracks": [{"audio_asset_id": original_id, "volume": 1.0}]},
+        json={
+            "tracks": [
+                {"audio_asset_id": original_id, "volume": 1.0},
+                {"audio_asset_id": stem_ids[0], "volume": 1.0},
+            ]
+        },
         headers=auth_headers,
     )
-    assert invalid.status_code == 404
+    assert invalid.status_code == 404  # el original ya contiene los stems: sólo se exporta solo
+
+    lower = await client.post(
+        f"/v1/projects/{pid}/exports/audio-mix/mp3",
+        json={**request, "semitones": -4},
+        headers=auth_headers,
+    )
+    assert lower.status_code == 200, lower.text
+    assert lower.json()["id"] != payload["id"]  # otra exportación, no la de tono original
+    assert lower.json()["meta"]["semitones"] == -4
+    too_far = await client.post(
+        f"/v1/projects/{pid}/exports/audio-mix/mp3",
+        json={**request, "semitones": 13},
+        headers=auth_headers,
+    )
+    assert too_far.status_code == 422
 
 
 async def test_new_separation_replaces_audio_stems_but_keeps_midi(

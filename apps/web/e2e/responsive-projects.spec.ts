@@ -108,7 +108,12 @@ test("crea un proyecto en dos pasos y conserva sus datos al volver", async ({ pa
   await page.getByRole("checkbox", { name: /Optional anonymous metrics/ }).check();
   await page.getByRole("button", { name: "Create project" }).click();
   await expect(page.getByRole("status")).toContainText(/Uploading|Finalizing/);
-  await expect(page).toHaveURL(new RegExp(`/projects/${CREATED_PROJECT_ID}(?:\\?view=prepare)?$`));
+  // Recién subida pregunta qué se quiere, y se puede dejar para luego.
+  const wants = page.getByRole("dialog", { name: "Now I want…" });
+  await expect(wants).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`/projects/${CREATED_PROJECT_ID}\\?view=prepare$`));
+  await wants.getByRole("button", { name: "Not now" }).click();
+  await expect(wants).toBeHidden();
 });
 
 test("mantiene el error de subida al regresar al primer paso", async ({ page }, testInfo) => {

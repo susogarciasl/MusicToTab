@@ -5,7 +5,7 @@ async function openMidi(page: Page) {
   await installMusicToTabMocks(page);
   await page.goto(`/projects/${PROJECT_ID}?view=midi`);
   await page.locator(".midi-studio").waitFor({ state: "visible" });
-  await expect(page.getByText("Loading MIDI events…")).toBeHidden();
+  await expect(page.getByText("Loading the notes…")).toBeHidden();
 }
 
 test("adapta rack y chips manteniendo las visualizaciones automáticas", async ({ page }, testInfo) => {

@@ -156,7 +156,9 @@ async def _clone_template(session: AsyncSession, template: Project, user: User) 
                 sample_rate=asset.sample_rate,
                 channels=asset.channels,
                 stem_name=asset.stem_name,
-                parent_asset_id=asset_ids.get(asset.parent_asset_id),
+                parent_asset_id=asset_ids.get(asset.parent_asset_id)
+                if asset.parent_asset_id
+                else None,
                 meta=meta,
             )
         )
@@ -201,11 +203,11 @@ async def _clone_template(session: AsyncSession, template: Project, user: User) 
             ScoreVersion(
                 id=version_ids[version.id],
                 track_id=track_ids[version.track_id],
-                parent_id=version_ids.get(version.parent_id),
+                parent_id=version_ids.get(version.parent_id) if version.parent_id else None,
                 revision=version.revision,
                 created_by="demo",
                 parameters=_remap(version.parameters or {}, id_map),
-                job_id=job_ids.get(version.job_id),
+                job_id=job_ids.get(version.job_id) if version.job_id else None,
             )
         )
 

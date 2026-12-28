@@ -56,3 +56,18 @@ test("cancela, reanuda y borra mediante controles propios de la aplicación", as
   await dialog.getByRole("button", { name: "Delete job" }).click();
   await expect(dialog).toBeHidden();
 });
+
+test("reescribe las partituras con otro compás sin transcribir otra vez", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== "phone-reference", "Flujo funcional único");
+  await installMusicToTabMocks(page, { initialJobs: [] });
+  await page.goto(`/projects/${PROJECT_ID}?view=prepare`);
+  await page.getByRole("button", { name: "I want to change…" }).click();
+  const dialog = page.getByRole("dialog", { name: "I want to change…" });
+  await dialog.getByText("The time signature", { exact: true }).click();
+  await dialog.getByRole("combobox", { name: "Time signature" }).selectOption("3/4");
+
+  const request = page.waitForRequest((r) => r.url().endsWith("/requests") && r.method() === "POST");
+  await dialog.getByRole("button", { name: /^Change it/ }).click();
+  expect((await request).postDataJSON()).toEqual({ goal: "meter", meter: "3/4" });
+  await expect(dialog).toBeHidden();
+});

@@ -1,0 +1,38 @@
+# MuScriptor y el modelo especializado de piano por CPU, para un servidor sin NVIDIA.
+# Los pesos de MuScriptor no van en la imagen: se bajan al volumen con el token (HF_TOKEN) de quien
+# ha aceptado su licencia. Contexto de build: raíz del repositorio.
+FROM python:3.12-slim@sha256:2c941e860699f878900b0edc2403613c234d4b32eda3cc9fa7036991a2a63c4a
+
+RUN apt-get update && apt-get install -y --no-install-recommends libsndfile1 ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest@sha256:e85be844203885286c60ffad8a858d48afb6c5a5c237ca0e67f12e74b8f174b1 /uv /uvx /bin/
+
+RUN uv venv /opt/muscriptor \
+    && uv pip install --no-cache --python /opt/muscriptor/bin/python \
+      --index-url https://download.pytorch.org/whl/cpu torch==2.11.0 torchaudio==2.11.0 \
+    && uv pip install --no-cache --python /opt/muscriptor/bin/python \
+      muscriptor==0.3.0 "fastapi>=0.115" "uvicorn>=0.32" "httpx>=0.28" "python-multipart>=0.0.20" \
+      piano-transcription-inference==0.0.6 "audioread>=3.0,<4" \
+    && /opt/muscriptor/bin/python -c "import torch, piano_transcription_inference; assert not torch.version.cuda"
+
+ENV PATH="/opt/muscriptor/bin:$PATH" \
+    PYTHONPATH=/opt/app \
+    HF_HOME=/models/huggingface \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    NUMBA_CACHE_DIR=/tmp/numba \
+    MTT_MUSCRIPTOR_DEVICE=cpu \
+    MTT_PIANO_TRANSCRIPTION_CHECKPOINT=/opt/piano/note_pedal.pth
+
+RUN mkdir -p /opt/piano /models \
+    && python -c "import hashlib, os, pathlib, urllib.request; p = pathlib.Path(os.environ['MTT_PIANO_TRANSCRIPTION_CHECKPOINT']); urllib.request.urlretrieve('https://zenodo.org/api/records/4034264/files/CRNN_note_F1%3D0.9677_pedal_F1%3D0.9186.pth/content', p); assert hashlib.md5(p.read_bytes()).hexdigest() == '22b961b77c1878239fec963362097045'"
+
+COPY services/orchestrator/muscriptor-entrypoint.sh /usr/local/bin/muscriptor-entrypoint
+COPY services/orchestrator/src/mtt_orchestrator/muscriptor_auth_proxy.py /opt/app/mtt_orchestrator/muscriptor_auth_proxy.py
+COPY services/orchestrator/src/mtt_orchestrator/remote_source.py /opt/app/mtt_orchestrator/remote_source.py
+RUN touch /opt/app/mtt_orchestrator/__init__.py && chmod 0755 /usr/local/bin/muscriptor-entrypoint
+
+RUN useradd --create-home --uid 10001 mtt && chown -R mtt:mtt /models
+USER mtt
+EXPOSE 8222
+ENTRYPOINT ["/usr/local/bin/muscriptor-entrypoint"]

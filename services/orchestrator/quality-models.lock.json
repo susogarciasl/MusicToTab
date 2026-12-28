@@ -24,5 +24,15 @@
     "config_size": 1800,
     "config_sha256": "a26685bc9ab10aab4dc153b74ec3559f1b4bd2251d129a13b6b22fe3a27d382d",
     "weights_license": "undocumented-upstream"
+  },
+  "beat_this": {
+    "name": "beat_this final0 (CPJKU)",
+    "package": "beat-this",
+    "package_version": "1.1.0",
+    "checkpoint": "final0.ckpt",
+    "checkpoint_url": "https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final0.ckpt",
+    "checkpoint_size": 81058141,
+    "checkpoint_sha256": "8c328b45f59d8dd3dff219253ff6a8d6482be57d0133a29140e2febbf8eb8331",
+    "weights_license": "MIT"
   }
 }

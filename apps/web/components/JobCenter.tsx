@@ -4,7 +4,11 @@ import { useEffect, useState } from "react";
 
 export interface StudioJob {
   job_id: string;
-  kind: "separation" | "guitar_separation" | "transcription";
+  kind: string;
+  /** Lo que hace, dicho para quien lo pidió. */
+  label?: string;
+  /** Encargo del que forma parte. `held`: parado porque falló un paso anterior. */
+  plan?: { id: string; step: number; total: number; held: boolean } | null;
   state: string;
   cancel_requested: boolean;
   stage: string | null;
@@ -61,6 +65,7 @@ const COMPUTE_PHASE_DETAILS: Record<string, string> = {
 
 const JOB_STATE_LABELS: Record<string, string> = {
   waiting_for_compute: "PREPARING",
+  pending: "WAITING",
   queued: "QUEUED",
   running: "PROCESSING",
   retrying: "RETRYING",
@@ -74,6 +79,10 @@ function jobPhaseLabel(job: StudioJob): string {
     return COMPUTE_PHASE_LABELS[job.compute_phase] ?? job.compute_phase;
   }
   return job.stage ?? "complete";
+}
+
+export function jobTitle(job: StudioJob): string {
+  return job.label || jobPhaseLabel(job);
 }
 
 function jobDetailLabel(job: StudioJob): string | null {
@@ -129,13 +138,14 @@ function JobCard({
         <JobElapsedTime job={job} />
       </header>
       <div className="job-stage">
-        <strong>{jobPhaseLabel(job)}</strong>
-        <b>{job.progress}%</b>
+        <strong>{jobTitle(job)}</strong>
+        {job.state !== "pending" && <b>{job.progress}%</b>}
       </div>
-      <div className="job-progress" role="progressbar" aria-label={`${job.kind} progress`} aria-valuenow={job.progress} aria-valuemin={0} aria-valuemax={100}>
+      {job.plan && job.plan.total > 1 && <small className="job-step">Step {job.plan.step} of {job.plan.total}</small>}
+      <div className="job-progress" role="progressbar" aria-label={`${jobTitle(job)} progress`} aria-valuenow={job.progress} aria-valuemin={0} aria-valuemax={100}>
         <i style={{ width: `${job.progress}%` }} />
       </div>
-      <div className="job-pipeline" aria-label="Job stages">
+      {job.state !== "pending" && <div className="job-pipeline" aria-label="Job stages">
         {job.estimated_stages.map((stage) => (
           <span
             key={stage}
@@ -143,17 +153,16 @@ function JobCard({
             title={stage}
           />
         ))}
-      </div>
+      </div>}
       {jobDetailLabel(job) && !TERMINAL_JOB_STATES.has(job.state) && <p>{jobDetailLabel(job)}</p>}
       {job.error && <p className="studio-inline-error">{job.error}</p>}
       <footer>
-        <code>{job.job_id.slice(0, 8)}</code>
         {!TERMINAL_JOB_STATES.has(job.state) && (
           <button type="button" onClick={() => onAction(job.job_id, "cancel")} disabled={job.cancel_requested}>
-            {job.cancel_requested ? "CANCELLING…" : "CANCEL"}
+            {job.cancel_requested ? "CANCELLING…" : job.state === "pending" ? "REMOVE" : "CANCEL"}
           </button>
         )}
-        {(job.state === "failed" || job.state === "cancelled") && (
+        {(job.state === "failed" || (job.state === "cancelled" && !job.plan?.held)) && (
           <button type="button" onClick={() => onAction(job.job_id, "resume")}>RESUME</button>
         )}
         {TERMINAL_JOB_STATES.has(job.state) && (
@@ -173,13 +182,20 @@ export function JobCenter({
   onAction: (jobId: string, action: "cancel" | "resume") => void;
   onDelete: (jobId: string) => void;
 }) {
-  const activeJobs = jobs.filter((job) => !TERMINAL_JOB_STATES.has(job.state));
+  // Primero lo que está en marcha y después la cola, en el orden en que se hará.
+  const activeJobs = jobs
+    .filter((job) => !TERMINAL_JOB_STATES.has(job.state))
+    .sort(
+      (a, b) =>
+        Number(a.state === "pending") - Number(b.state === "pending") ||
+        (a.created_at ?? "").localeCompare(b.created_at ?? ""),
+    );
   const previousJobs = jobs.filter((job) => TERMINAL_JOB_STATES.has(job.state));
 
   return (
     <>
       <header className="panel-heading">
-        <div><span>03</span><strong>JOBS</strong></div>
+        <div><strong>JOBS</strong></div>
         <small className={activeJobs.length ? "is-busy" : ""}>{activeJobs.length ? `${activeJobs.length} ACTIVE` : "IDLE"}</small>
       </header>
       <div className="jobs-summary-grid">
@@ -214,7 +230,7 @@ export function JobProgressCapsule({ job, onOpen }: { job: StudioJob | null; onO
   if (!job) return null;
   return (
     <button type="button" className="job-progress-capsule" onClick={onOpen} aria-label={`Open jobs, ${job.progress}% complete`}>
-      <span><i /><strong>{jobPhaseLabel(job)}</strong><small>{job.progress}%</small></span>
+      <span><i /><strong>{jobTitle(job)}</strong><small>{job.progress}%</small></span>
       <span className="job-capsule-progress"><i style={{ width: `${job.progress}%` }} /></span>
       <JobElapsedTime job={job} />
     </button>

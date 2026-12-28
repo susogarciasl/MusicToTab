@@ -11,8 +11,19 @@ from observability import bind_trace_id, clear_context, configure_logging, get_l
 from api.compute_control import reconcile_compute
 from api.config import Settings, get_settings
 from api.db import create_engine, create_sessionmaker
+from api.plans import run_plans
 from api.queue import close_arq_pool
-from api.routers import admin, auth, jobs, projects, system, tracks
+from api.routers import (
+    admin,
+    arrangements,
+    auth,
+    jobs,
+    plans,
+    projects,
+    storage_files,
+    system,
+    tracks,
+)
 
 log = get_logger("api")
 
@@ -38,14 +49,16 @@ def create_app(settings: Settings | None = None, storage: Storage | None = None)
             log.warning("storage.backend_unavailable", error=str(exc))
         if settings.elastic_compute_enabled:
             app.state.compute_reconciler_task = asyncio.create_task(reconcile_compute(app))
+        app.state.plans_task = asyncio.create_task(run_plans(app))
         try:
             yield
         finally:
-            task = getattr(app.state, "compute_reconciler_task", None)
-            if task is not None:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+            for name in ("compute_reconciler_task", "plans_task"):
+                task = getattr(app.state, name, None)
+                if task is not None:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
             await close_arq_pool(app)
             await close_storage(app.state.storage)
             await app.state.engine.dispose()
@@ -86,6 +99,9 @@ def create_app(settings: Settings | None = None, storage: Storage | None = None)
     app.include_router(projects.router)
     app.include_router(jobs.router)
     app.include_router(tracks.router)
+    app.include_router(arrangements.router)
+    app.include_router(plans.router)
+    app.include_router(storage_files.router)
     return app
 
 

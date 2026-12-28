@@ -1,27 +1,34 @@
 """Etapa 6 — Notación (§5.1, §6.5): limpieza, cuantización y persistencia de eventos."""
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from mtt_core.models import MusicalEventRow, ScoreVersion, Track
+from mtt_core.jobs import RENOTATION, ModelOutputError
+from mtt_core.models import MusicalEventRow, ProcessingJob, ScoreVersion, Track
 from music_schema import EventType, MusicalEvent, Provenance
 from notation_engine import (
     BeatGrid,
     clean_hits,
     clean_notes,
+    estimate_key,
+    fuse_repeated_bass,
     grid_events,
+    notate_piano,
     quantize_hits,
     quantize_notes,
+    refine_grid,
+    stored_grid,
 )
-from notation_engine.tablature import STRING_INSTRUMENTS, attach_tablature, config_for
+from notation_engine.tablature import attach_tablature, config_for, string_family
 from sqlalchemy import select
 
 from mtt_orchestrator.pipeline import StageContext, StageSpec, register_stage
-from mtt_orchestrator.stages.common import get_json, requested_instruments
+from mtt_orchestrator.stages.common import get_json, object_key, requested_instruments
 from mtt_orchestrator.stages.publish import load_version_events
 
-NOTATION_VERSION = "notation-2-readable-timing"
+NOTATION_VERSION = "notation-6-meter"
 
 # Perfil conservador para que la partitura refleje las voces principales del detector sin
 # convertir activaciones fugaces de baja energía en semicorcheas accesorias. Los tiempos que
@@ -72,6 +79,12 @@ def _instrument_family(instrument: str) -> str:
 
 
 async def key_inputs(ctx: StageContext) -> dict[str, Any]:
+    if ctx.job.kind == RENOTATION:
+        return {
+            "notation": ctx.params.get("notation", {}),
+            "version": NOTATION_VERSION,
+            "job": str(ctx.job.id),
+        }
     return {
         "transcribe": ctx.results["transcribe"],
         "analysis": ctx.results["analyze"]["analysis_key"],
@@ -167,9 +180,24 @@ def _row(event: MusicalEvent, version_id: uuid.UUID, track_id: uuid.UUID) -> Mus
     )
 
 
-async def run(ctx: StageContext) -> dict[str, Any]:
-    analysis = await get_json(ctx, ctx.results["analyze"]["analysis_key"])
-    rhythm = analysis["rhythm"]
+MIN_NOTES_FOR_KEY = 50
+
+
+async def _heard(
+    ctx: StageContext, raw_keys: list[str]
+) -> tuple[list[dict[str, Any]], list[float]]:
+    """Todas las notas de una transcripción y los golpes de caja, para ajustar la rejilla."""
+    notes: list[dict[str, Any]] = []
+    snares: list[float] = []
+    for raw_key in raw_keys:
+        raw = await get_json(ctx, raw_key)
+        notes += raw.get("notes") or []
+        snares += [h["onset"] for h in raw.get("hits") or [] if h["drum_class"] == "snare"]
+    return notes, snares
+
+
+def _detected_grid(rhythm: dict[str, Any]) -> tuple[BeatGrid, bool]:
+    """Pulsos tal como los dio el detector, y si sus principios de compás son de fiar."""
     grid = BeatGrid(
         beats=rhythm["beats"],
         downbeats=rhythm["downbeats"],
@@ -177,13 +205,95 @@ async def run(ctx: StageContext) -> dict[str, Any]:
         numerator=rhythm["numerator"],
         denominator=rhythm["denominator"],
     )
-    notation = ctx.params.get("notation", {})
+    return grid, str(rhythm.get("model_name", "")).startswith("beat_this")
+
+
+def _song_key(heard: list[dict[str, Any]], analysis: dict[str, Any]) -> dict[str, Any]:
+    if len(heard) >= MIN_NOTES_FOR_KEY and (key := estimate_key(heard)):
+        return {"tonic": key[0], "mode": key[1], "confidence": None}
+    return analysis.get("key") or {}
+
+
+def _write_notes(
+    instrument: str,
+    notes: list[dict[str, Any]],
+    grid: BeatGrid,
+    track_id: str,
+    prov: Provenance,
+    notation: dict[str, Any],
+    inst_cfg: dict[str, Any],
+) -> tuple[list[MusicalEvent], dict[str, Any] | None]:
+    """Notas ya limpias escritas en la rejilla, con tablatura si el instrumento es de cuerda."""
     subdivisions = _subdivisions(notation)
     preserve_microtiming = bool(notation.get("preserve_microtiming", False))
-    transcribed = ctx.results["transcribe"]["instruments"]
-    requested = {i["type"]: i for i in requested_instruments(ctx)}
+    family = _instrument_family(instrument)
+    if family == "piano":
+        notes = fuse_repeated_bass(notes, grid)
+    # Con la cuantización forzada por el usuario se respeta su rejilla nota a nota.
+    if family == "piano" and subdivisions == (4, 3):
+        events = notate_piano(
+            notes, grid, track_id, prov, preserve_microtiming=preserve_microtiming
+        )
+    else:
+        events = quantize_notes(
+            notes,
+            grid,
+            track_id,
+            prov,
+            subdivisions,
+            preserve_microtiming=preserve_microtiming,
+        )
+    # Digitación / tablatura para instrumentos de cuerda (F3.3, F3.5, F3.7)
+    if not string_family(instrument):
+        return events, None
+    config = config_for(
+        instrument,
+        tuning_names=inst_cfg.get("tuning"),
+        capo=int(inst_cfg.get("capo", 0)),
+        max_fret=int(inst_cfg.get("max_fret", 24)),
+        prefer=inst_cfg.get("fingering", "compact"),
+    )
+    return events, attach_tablature(events, config)
+
+
+async def run(ctx: StageContext) -> dict[str, Any]:
+    if ctx.job.kind == RENOTATION:
+        return await _renotate(ctx)
+    analysis_key = ctx.results["analyze"]["analysis_key"]
+    analysis = await get_json(ctx, analysis_key)
+    grid, trusted = _detected_grid(analysis["rhythm"])
     regen = ctx.params.get("regenerate")  # {"base_version_id", "start_seconds", "end_seconds"}
-    key_info = analysis.get("key") or {}
+    transcribed = ctx.results["transcribe"]["instruments"]
+    heard_keys = [info["raw_key"] for info in transcribed.values()]
+    heard, snares = await _heard(ctx, heard_keys)
+    refined = True
+    if regen:
+        # Un trozo suelto sigue en la rejilla de su versión base: se ajusta con las notas de ella.
+        base_id = uuid.UUID(regen["base_version_id"])
+        base = await ctx.session.get(ScoreVersion, base_id)
+        refined = bool(base and (base.parameters or {}).get("refined_grid"))
+        heard = [
+            {
+                "onset": e.time_seconds,
+                "offset": e.time_seconds + max(0.02, e.duration_seconds),
+                "pitch_midi": e.pitch_midi,
+                "velocity": e.velocity or 80,
+            }
+            for e in await load_version_events(ctx.session, base_id)
+            if e.type == EventType.NOTE and e.pitch_midi is not None
+        ]
+    notation = ctx.params.get("notation", {})
+    if refined:
+        # Un trozo suelto conserva el compás de su versión base.
+        meter = str(notation.get("meter") or "auto")
+        if regen and base is not None:
+            params = base.parameters or {}
+            meter = f"{params.get('numerator', 4)}/{params.get('denominator', 4)}"
+        grid = refine_grid(grid, heard, snares, meter=meter, trust_downbeats=trusted)
+    subdivisions = _subdivisions(notation)
+    preserve_microtiming = bool(notation.get("preserve_microtiming", False))
+    requested = {i["type"]: i for i in requested_instruments(ctx)}
+    key_info = _song_key(heard, analysis)
 
     versions: dict[str, Any] = {}
     for instrument, info in transcribed.items():
@@ -237,6 +347,7 @@ async def run(ctx: StageContext) -> dict[str, Any]:
                 "model_parameters": raw.get("parameters", {}),
                 "transcription_engine": ctx.params.get("transcription_engine", "separation"),
                 "generation_id": ctx.params.get("generation_id"),
+                "source_stem": ctx.params.get("source_stem_name") or "mix",
                 "separation": {
                     key: ctx.results["separate"].get(key)
                     for key in (
@@ -252,10 +363,19 @@ async def run(ctx: StageContext) -> dict[str, Any]:
                         "quality_checks",
                     )
                 },
+                "refined_grid": refined,
+                "grid": stored_grid(grid),
                 "tempo_bpm": grid.tempo_bpm,
                 "numerator": grid.numerator,
                 "denominator": grid.denominator,
                 "key": {k: key_info.get(k) for k in ("tonic", "mode", "confidence")},
+                # De dónde salió, para reescribirla con otro compás sin volver a transcribir.
+                "sources": {
+                    "analysis_key": analysis_key,
+                    "raw_key": info["raw_key"],
+                    "heard_keys": heard_keys,
+                    "instrument": requested.get(instrument, {}),
+                },
                 **({"regenerate": regen} if regen else {}),
             },
             job_id=ctx.job.id,
@@ -281,25 +401,10 @@ async def run(ctx: StageContext) -> dict[str, Any]:
                 monophonic=family == "bass",
                 **note_cleanup,
             )
-            note_events = quantize_notes(
-                notes,
-                grid,
-                track_id,
-                prov,
-                subdivisions,
-                preserve_microtiming=preserve_microtiming,
+            note_events, tab_metrics = _write_notes(
+                instrument, notes, grid, track_id, prov, notation, requested.get(instrument, {})
             )
-            # Digitación / tablatura para instrumentos de cuerda (F3.3, F3.5, F3.7)
-            if instrument in STRING_INSTRUMENTS:
-                inst_cfg = requested.get(instrument, {})
-                config = config_for(
-                    instrument,
-                    tuning_names=inst_cfg.get("tuning"),
-                    capo=int(inst_cfg.get("capo", 0)),
-                    max_fret=int(inst_cfg.get("max_fret", 24)),
-                    prefer=inst_cfg.get("fingering", "compact"),
-                )
-                tab_metrics = attach_tablature(note_events, config)
+            if tab_metrics is not None:
                 version.parameters = {**version.parameters, "tablature_metrics": tab_metrics}
             events += note_events
         if base_version is not None and regen:
@@ -344,6 +449,253 @@ async def run(ctx: StageContext) -> dict[str, Any]:
         "numerator": grid.numerator,
         "denominator": grid.denominator,
     }
+
+
+def _was_edited(version: ScoreVersion) -> bool:
+    """Lo cambiado a mano o por trozos no está en las notas crudas: hay que partir de la versión."""
+    params = version.parameters or {}
+    return "edit" in params or "regenerate" in params
+
+
+async def _version_sources(
+    ctx: StageContext, track: Track, version: ScoreVersion
+) -> dict[str, Any] | None:
+    """Análisis y notas crudas de los que salió una versión.
+
+    Las de antes de guardar `sources` lo sacan del trabajo que las creó. Si las notas crudas ya no
+    están, `raw_key` va a None y se reescribe a partir de las notas de la propia versión.
+    """
+    params = version.parameters or {}
+    sources = params.get("sources")
+    if not sources:
+        for job_id in (params.get("generation_id"), version.job_id):
+            job = await ctx.session.get(ProcessingJob, uuid.UUID(str(job_id))) if job_id else None
+            if job is None or job.project_id != ctx.project.id:
+                continue
+            results = job.stage_results or {}
+            if "analyze" not in results or "transcribe" not in results:
+                continue
+            instruments = results["transcribe"]["instruments"]
+            name = track.source_instrument or track.instrument
+            requested = {i["type"]: i for i in (job.params or {}).get("instruments", [])}
+            sources = {
+                "analysis_key": results["analyze"]["analysis_key"],
+                "raw_key": instruments.get(name, {}).get("raw_key"),
+                "heard_keys": [info["raw_key"] for info in instruments.values()],
+                "instrument": requested.get(name, {}),
+            }
+            break
+    if not sources and params.get("generation_id"):
+        # Trabajo borrado del historial: sus ficheros siguen en el almacén.
+        key = object_key(ctx.project.id, "jobs", str(params["generation_id"]), "analysis.json")
+        sources = {"analysis_key": key, "raw_key": None, "heard_keys": [], "instrument": {}}
+    if not sources or await ctx.storage.head(sources["analysis_key"]) is None:
+        return None
+    keys = [k for k in (sources["raw_key"], *sources["heard_keys"]) if k]
+    for key in keys:
+        if await ctx.storage.head(key) is None:
+            return {**sources, "raw_key": None, "heard_keys": []}
+    return dict(sources)
+
+
+def _version_notes(events: list[MusicalEvent]) -> list[dict[str, Any]]:
+    """Notas de una versión con el formato de las crudas: el tiempo es el que se oye."""
+    return [
+        {
+            "onset": e.time_seconds,
+            "offset": e.time_seconds + max(0.02, e.duration_seconds),
+            "pitch_midi": e.pitch_midi,
+            "velocity": e.velocity or 80,
+            "onset_confidence": e.confidence.onset if e.confidence else None,
+            "pitch_confidence": e.confidence.pitch if e.confidence else None,
+            "duration_confidence": e.confidence.duration if e.confidence else None,
+            "technique": e.notation.technique if e.notation else None,
+        }
+        for e in events
+        if e.type == EventType.NOTE and e.pitch_midi is not None
+    ]
+
+
+def _version_hits(events: list[MusicalEvent]) -> list[dict[str, Any]]:
+    return [
+        {
+            "onset": e.time_seconds,
+            "drum_class": e.drum_class.value,
+            "velocity": e.velocity or 80,
+            "confidence": e.confidence.onset if e.confidence else None,
+        }
+        for e in events
+        if e.type == EventType.DRUM_HIT and e.drum_class is not None
+    ]
+
+
+async def _renotate(ctx: StageContext) -> dict[str, Any]:
+    """Reescribe las transcripciones con otro compás a partir de las notas guardadas.
+
+    Es el mismo camino que al transcribir (rejilla, limpieza y notación), sin los modelos. Las
+    pistas que salieron juntas de una transcripción comparten rejilla.
+    """
+    meter = str(ctx.params["notation"]["meter"])
+    tracks = (
+        await ctx.session.scalars(
+            select(Track)
+            .where(Track.project_id == ctx.project.id, Track.source_type.like("transcription%"))
+            .order_by(Track.created_at)
+        )
+    ).all()
+    groups: dict[str, list[tuple[Track, ScoreVersion, dict[str, Any]]]] = {}
+    for track in tracks:
+        latest = await ctx.session.scalar(
+            select(ScoreVersion)
+            .where(ScoreVersion.track_id == track.id)
+            .order_by(ScoreVersion.revision.desc())
+        )
+        if latest is None:
+            continue
+        sources = await _version_sources(ctx, track, latest)
+        if sources is None:
+            raise ModelOutputError(
+                "The beat analysis of this transcription is missing: transcribe the song again"
+            )
+        groups.setdefault(sources["analysis_key"] + "|".join(sources["heard_keys"]), []).append(
+            (track, latest, sources)
+        )
+    if not groups:
+        raise ModelOutputError("There are no transcriptions to rewrite")
+
+    versions: dict[str, Any] = {}
+    first_grid: BeatGrid | None = None
+    for members in groups.values():
+        await ctx.check_cancelled()
+        stored = {t.id: await load_version_events(ctx.session, v.id) for t, v, _ in members}
+        shared = members[0][2]
+        if shared["heard_keys"]:
+            heard, snares = await _heard(ctx, shared["heard_keys"])
+        else:
+            events_heard = [e for events in stored.values() for e in events]
+            heard = _version_notes(events_heard)
+            hits_heard = _version_hits(events_heard)
+            snares = [h["onset"] for h in hits_heard if h["drum_class"] == "snare"]
+        analysis = await get_json(ctx, shared["analysis_key"])
+        detected, trusted = _detected_grid(analysis["rhythm"])
+        grid = await asyncio.to_thread(
+            refine_grid, detected, heard, snares, meter=meter, trust_downbeats=trusted
+        )
+        first_grid = first_grid or grid
+        key_info = _song_key(heard, analysis)
+        for track, latest, sources in members:
+            name = await _rewrite_track(
+                ctx, track, latest, sources, stored[track.id], grid, key_info, meter, versions
+            )
+            ctx.log.info("postprocess.version_rewritten", instrument=name, meter=meter)
+    assert first_grid is not None
+    return {
+        "versions": versions,
+        "tempo_bpm": first_grid.tempo_bpm,
+        "numerator": first_grid.numerator,
+        "denominator": first_grid.denominator,
+    }
+
+
+async def _rewrite_track(
+    ctx: StageContext,
+    track: Track,
+    latest: ScoreVersion,
+    sources: dict[str, Any],
+    stored: list[MusicalEvent],
+    grid: BeatGrid,
+    key_info: dict[str, Any],
+    meter: str,
+    versions: dict[str, Any],
+) -> str:
+    params = dict(latest.parameters or {})
+    notation = {**(params.get("notation") or {}), "meter": meter}
+    instrument = track.source_instrument or track.instrument
+    raw = None
+    if sources["raw_key"] and not _was_edited(latest):
+        raw = await get_json(ctx, sources["raw_key"])
+    origin = raw or {}
+    prov = Provenance(
+        model=str(origin.get("model_name") or params.get("model") or track.model_ref or "unknown"),
+        model_version=str(origin.get("model_version") or params.get("model_version") or "unknown"),
+        requested_profile=origin.get("requested_profile") or params.get("requested_profile"),
+        effective_profile=origin.get("effective_profile") or params.get("effective_profile"),
+        weights_sha256=origin.get("weights_sha256") or params.get("weights_sha256"),
+        device=origin.get("device") or params.get("device"),
+        parameters=origin.get("parameters") or params.get("model_parameters"),
+        source_asset_id=origin.get("source_asset_id"),
+        generated_at=datetime.now(UTC),
+    )
+    params.pop("tablature_metrics", None)
+    params.update(
+        notation=notation,
+        sources=sources,
+        refined_grid=True,
+        grid=stored_grid(grid),
+        tempo_bpm=grid.tempo_bpm,
+        numerator=grid.numerator,
+        denominator=grid.denominator,
+        key={k: key_info.get(k) for k in ("tonic", "mode", "confidence")},
+    )
+    version = ScoreVersion(
+        track_id=track.id,
+        parent_id=latest.id,
+        revision=latest.revision + 1,
+        created_by="system",
+        parameters=params,
+        job_id=ctx.job.id,
+    )
+    ctx.session.add(version)
+    await ctx.session.flush()
+
+    track_id = str(track.id)
+    events: list[MusicalEvent] = grid_events(grid, track_id, prov)
+    if instrument == "drums":
+        events += quantize_hits(
+            clean_hits(raw["hits"]) if raw else _version_hits(stored),
+            grid,
+            track_id,
+            prov,
+            _subdivisions(notation),
+            preserve_microtiming=bool(notation.get("preserve_microtiming", False)),
+        )
+    else:
+        if raw:
+            cleanup = note_cleanup_for(
+                instrument,
+                str(params.get("transcription_engine") or "separation"),
+                str(raw.get("model_name") or ""),
+            )
+            notes = clean_notes(
+                raw["notes"], monophonic=_instrument_family(instrument) == "bass", **cleanup
+            )
+        else:
+            notes = _version_notes(stored)
+        inst_cfg = dict(sources.get("instrument") or {})
+        if track.tuning is not None:
+            inst_cfg["tuning"] = track.tuning
+        written, tab_metrics = await asyncio.to_thread(
+            _write_notes, instrument, notes, grid, track_id, prov, notation, inst_cfg
+        )
+        if tab_metrics is not None:
+            version.parameters = {**version.parameters, "tablature_metrics": tab_metrics}
+        events += written
+    ctx.session.add_all(_row(e, version.id, track.id) for e in events)
+    await ctx.session.flush()
+
+    # Dos pistas pueden compartir instrumento; el nombre es también el del fichero exportado.
+    name = instrument if instrument not in versions else f"{instrument}-{track_id[:8]}"
+    versions[name] = {
+        "track_id": track_id,
+        "score_version_id": str(version.id),
+        "revision": version.revision,
+        "n_events": len(events),
+        "tempo_bpm": grid.tempo_bpm,
+        "numerator": grid.numerator,
+        "denominator": grid.denominator,
+        "replaced_score_version_ids": [str(latest.id)],
+    }
+    return name
 
 
 register_stage(StageSpec("postprocess", key_inputs, run))

@@ -25,6 +25,7 @@ from model_adapters.model_metadata import (
     bs_roformer_asset_paths,
 )
 from model_adapters.runtime_device import torch_device_info
+from model_adapters.separation.openvino_runtime import load_openvino_network
 
 BS_ROFORMER_SAMPLE_RATE = 44_100
 # Ventana CPU de 6,67 s: reduce el coste cuadrático de atención frente a los 13,35 s del
@@ -51,7 +52,7 @@ class BSRoformerSeparator:
     stem_names = BS_ROFORMER_STEMS
     weights_sha256 = BS_ROFORMER_CHECKPOINT_SHA256
 
-    def __init__(self, device: str | None = None):
+    def __init__(self, device: str | None = None, use_openvino: bool = True):
         try:
             import torch
             import yaml
@@ -76,15 +77,21 @@ class BSRoformerSeparator:
 
         with config_path.open(encoding="utf-8") as stream:
             config = ConfigDict(yaml.load(stream, Loader=SafeLoaderWithTuple))
-        model = get_model_from_config("bs_roformer", config)
-        state = torch.load(
-            checkpoint,
-            map_location=torch.device("cpu"),
-            weights_only=True,
+
+        def load_torch():
+            model = get_model_from_config("bs_roformer", config)
+            state = torch.load(
+                checkpoint,
+                map_location=torch.device("cpu"),
+                weights_only=True,
+            )
+            model.load_state_dict(state)
+            return model.eval().to(target_device)
+
+        # OpenVINO es una alternativa opcional para CPU y GPU de Intel; con CUDA no pinta nada.
+        network = (
+            load_openvino_network(load_torch) if use_openvino and target_device == "cpu" else None
         )
-        model.load_state_dict(state)
-        del state
-        model.eval().to(target_device)
 
         self.model_version = (
             f"{version('bs-roformer-infer')}+ckpt.{BS_ROFORMER_CHECKPOINT_SHA256[:12]}."
@@ -93,7 +100,7 @@ class BSRoformerSeparator:
         self.device = target_device
         self.device_info = device_info
         self._torch = torch
-        self._model = model
+        self._model = network or load_torch()
         self._config = config
         self.last_run_metadata: dict[str, Any] = {}
 
@@ -236,6 +243,7 @@ class BSRoformerSeparator:
             "reconstruction_snr_db": reconstruction_snr_db,
             "correction_target": "other",
             "device": self.device,
+            "runtime": getattr(self._model, "runtime", "torch"),
         }
         return StemSet(
             stems=stems,

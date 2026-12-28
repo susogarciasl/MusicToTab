@@ -86,9 +86,10 @@ export function closestDurationBeats(beats: number | undefined): number {
 export async function fetchMusicXml(
   versionId: string,
   colorByConfidence: boolean,
+  semitones = 0,
 ): Promise<string> {
   const res = await fetch(
-    `${API_URL}/v1/score-versions/${versionId}/musicxml?color_by_confidence=${colorByConfidence}`,
+    `${API_URL}/v1/score-versions/${versionId}/musicxml?color_by_confidence=${colorByConfidence}&semitones=${semitones}`,
     { credentials: "include" },
   );
   handleAuthenticationFailure(res, true);

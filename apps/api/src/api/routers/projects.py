@@ -23,10 +23,12 @@ from mtt_core.models import (
     Track,
 )
 from mtt_core.storage import Storage
+from notation_engine import MAX_SEMITONES
 from observability import get_logger
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
+from api.audio_pitch import mix_transposed
 from api.deps import CurrentUser, SessionDep, SettingsDep
 from api.queue import get_arq_pool, purge_queued_stage_messages
 from api.schemas import (
@@ -35,10 +37,22 @@ from api.schemas import (
     ProjectCreate,
     ProjectResponse,
     ProjectUpdate,
+    RenditionRequest,
+    RenditionResponse,
     UploadRequest,
     UploadResponse,
+    WaveformResponse,
 )
 from api.storage import get_storage, sniff_audio_mime
+from api.track_audio import (
+    KEPT_RENDITIONS,
+    derived_keys,
+    kept_renditions,
+    preparing,
+    render_file,
+    rendition_key,
+    waveform_key,
+)
 
 router = APIRouter(prefix="/v1", tags=["projects"])
 log = get_logger("api.projects")
@@ -54,6 +68,7 @@ class MixTrackRequest(BaseModel):
 
 class MixExportRequest(BaseModel):
     tracks: list[MixTrackRequest] = Field(min_length=1, max_length=16)
+    semitones: int = Field(default=0, ge=-MAX_SEMITONES, le=MAX_SEMITONES)
 
 
 async def get_owned_project(project_id: str, user: CurrentUser, session: SessionDep) -> Project:
@@ -236,6 +251,7 @@ async def delete_project(
     active_jobs: list[ProcessingJob] = []
     queued_states = {
         JobState.CREATED,
+        JobState.PENDING,
         JobState.QUEUED,
         JobState.WAITING_FOR_COMPUTE,
         JobState.RETRYING,
@@ -500,7 +516,9 @@ async def export_audio_mix_mp3(
     session: SessionDep,
     storage: StorageDep,
 ):
-    """Exporta la mezcla audible de los stems seleccionados y sus volúmenes."""
+    """Exporta la mezcla audible de los stems seleccionados, con sus volúmenes y transportada.
+
+    El audio original también vale, pero solo: ya contiene todo lo demás."""
     requested_ids = [item.audio_asset_id for item in body.tracks]
     if len(set(requested_ids)) != len(requested_ids):
         raise HTTPException(
@@ -512,7 +530,7 @@ async def export_audio_mix_mp3(
             select(AudioAsset).where(
                 AudioAsset.project_id == project.id,
                 AudioAsset.id.in_(requested_ids),
-                AudioAsset.kind == "stem",
+                AudioAsset.kind.in_(("stem", "original") if len(requested_ids) == 1 else ("stem",)),
                 AudioAsset.status == "ready",
             )
         )
@@ -532,10 +550,13 @@ async def export_audio_mix_mp3(
             }
             for item in body.tracks
         ),
-        key=lambda item: item["audio_asset_id"],
+        key=lambda item: str(item["audio_asset_id"]),
     )
+    signed: object = normalized_mix
+    if body.semitones:
+        signed = {"tracks": normalized_mix, "semitones": body.semitones}
     signature = hashlib.sha256(
-        json.dumps(normalized_mix, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(signed, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     existing_rows = (
         await session.scalars(
@@ -558,16 +579,23 @@ async def export_audio_mix_mp3(
     with tempfile.TemporaryDirectory(prefix="mtt-mix-") as tmp:
         tmp_path = Path(tmp)
         sources: list[tuple[Path, float]] = []
+        fixed: list[bool] = []  # la batería no tiene tono que transportar
         for index, item in enumerate(body.tracks):
             stem = stems[item.audio_asset_id]
-            source = tmp_path / f"stem-{index}.wav"
+            source = tmp_path / f"stem-{index}{Path(stem.uri).suffix or '.wav'}"
             await storage.download_file(stem.uri, source)
             sources.append((source, item.volume))
+            fixed.append(stem.stem_name == "drums")
         target = tmp_path / "selected-stems-mix.mp3"
         try:
-            duration, sample_rate, channels = await asyncio.to_thread(
-                _mix_wavs_to_mp3, sources, target
-            )
+            if body.semitones:
+                duration, sample_rate, channels = await asyncio.to_thread(
+                    mix_transposed, sources, fixed, body.semitones, target
+                )
+            else:
+                duration, sample_rate, channels = await asyncio.to_thread(
+                    _mix_wavs_to_mp3, sources, target
+                )
         except Exception as exc:  # noqa: BLE001 — se traduce a un diagnóstico HTTP legible
             raise HTTPException(
                 status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -589,6 +617,7 @@ async def export_audio_mix_mp3(
                 "export_format": "mp3",
                 "mix_signature": signature,
                 "tracks": normalized_mix,
+                "semitones": body.semitones,
             },
         )
         await storage.upload_file(target, export.uri, "audio/mpeg")
@@ -633,6 +662,102 @@ async def get_asset(
     return await asset_response(asset, storage)
 
 
+WAVEFORM_STEP = 0.25
+WAVEFORM_FLOOR = -90
+
+
+def _waveform_levels(path: Path) -> list[int]:
+    """Volumen (dBFS, RMS) de cada tramo de la pista, sin cargarla entera en memoria."""
+    with sf.SoundFile(path) as audio:
+        size = max(1, round(audio.samplerate * WAVEFORM_STEP))
+        levels: list[int] = []
+        for block in audio.blocks(blocksize=size, dtype="float32", always_2d=True):
+            rms = float(np.sqrt(np.mean(np.square(block)))) if len(block) else 0.0
+            level = 20 * np.log10(rms) if rms > 0 else WAVEFORM_FLOOR
+            levels.append(max(WAVEFORM_FLOOR, round(level)))
+    return levels
+
+
+async def _song_track(session: SessionDep, project: Project, asset_id: uuid.UUID) -> AudioAsset:
+    """El original o una pista separada, lista para oírse."""
+    asset = await session.get(AudioAsset, asset_id)
+    if (
+        asset is None
+        or asset.project_id != project.id
+        or asset.kind not in ("original", "stem")
+        or asset.status != "ready"
+    ):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Audio track not found")
+    return asset
+
+
+@router.post(
+    "/projects/{project_id}/assets/{asset_id}/renditions", response_model=RenditionResponse
+)
+async def prepare_rendition(
+    asset_id: uuid.UUID,
+    body: RenditionRequest,
+    project: OwnedProject,
+    session: SessionDep,
+    storage: StorageDep,
+):
+    """La pista en otro tono o más despacio, para tocar encima. La batería no se transporta."""
+    asset = await _song_track(session, project, asset_id)
+    wanted = (0 if asset.stem_name == "drums" else body.semitones, body.tempo_percent)
+    if wanted == (0, 100):
+        return RenditionResponse(download_url=await storage.presign_get(asset.uri))
+    key = rendition_key(asset, *wanted)
+    async with preparing(key):
+        if await storage.head(key) is None:
+            with tempfile.TemporaryDirectory(prefix="mtt-rendition-") as tmp:
+                source, target = Path(tmp) / "audio", Path(tmp) / "rendition.wav"
+                await storage.download_file(asset.uri, source)
+                try:
+                    seconds = (await asyncio.to_thread(sf.info, str(source))).duration
+                    await render_file(source, target, *wanted, seconds)
+                except (RuntimeError, sf.LibsndfileError) as exc:
+                    log.error("asset.rendition_failed", asset_id=str(asset_id), error=str(exc))
+                    raise HTTPException(
+                        status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        "Could not change the key or the tempo of the audio track",
+                    ) from exc
+                await storage.upload_file(target, key, "audio/wav")
+        # Se guardan las últimas usadas; las demás se vuelven a hacer si hacen falta.
+        await session.refresh(asset, with_for_update=True)
+        used = [wanted, *(value for value in kept_renditions(asset) if value != wanted)]
+        asset.meta = {
+            **(asset.meta or {}),
+            "renditions": [list(value) for value in used[:KEPT_RENDITIONS]],
+        }
+        await session.commit()
+        for value in used[KEPT_RENDITIONS:]:
+            await storage.delete_object(rendition_key(asset, *value))
+    return RenditionResponse(download_url=await storage.presign_get(key))
+
+
+@router.get("/projects/{project_id}/assets/{asset_id}/waveform", response_model=WaveformResponse)
+async def get_waveform(
+    asset_id: uuid.UUID, project: OwnedProject, session: SessionDep, storage: StorageDep
+):
+    """Cuánto suena una pista a lo largo de la canción. Se calcula una vez y queda guardado."""
+    asset = await _song_track(session, project, asset_id)
+    key = waveform_key(asset)
+    if await storage.head(key) is not None:
+        return json.loads(await storage.get_bytes(key))
+    with tempfile.TemporaryDirectory(prefix="mtt-waveform-") as tmp:
+        source = Path(tmp) / "audio"
+        await storage.download_file(asset.uri, source)
+        try:
+            levels = await asyncio.to_thread(_waveform_levels, source)
+        except sf.LibsndfileError as exc:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY, "Could not read the audio track"
+            ) from exc
+    waveform = {"step_seconds": WAVEFORM_STEP, "levels": levels}
+    await storage.put_bytes(key, json.dumps(waveform).encode(), "application/json")
+    return waveform
+
+
 @router.delete("/projects/{project_id}/assets/{asset_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_asset(
     asset_id: str, project: OwnedProject, session: SessionDep, storage: StorageDep
@@ -656,6 +781,11 @@ async def delete_asset(
             await storage.delete_object(asset.uri)
         except Exception as exc:  # noqa: BLE001 — el objeto puede no existir ya
             log.warning("asset.delete_object_failed", uri=asset.uri, error=str(exc))
+    for key in derived_keys(asset):
+        try:
+            await storage.delete_object(key)
+        except Exception as exc:  # noqa: BLE001 — puede no haberse calculado nunca
+            log.warning("asset.delete_derived_failed", key=key, error=str(exc))
     await session.delete(asset)
     await session.commit()
     log.info("asset.deleted", asset_id=asset_id, kind=asset.kind)

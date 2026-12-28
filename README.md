@@ -122,6 +122,54 @@ La UI sólo habilita este motor si su `/health` responde. La primera ejecución 
 autorizados y los cachea fuera del proyecto. El modelo procesa una transcripción a la vez y puede
 ser sensiblemente más lento que tiempo real en CPU.
 
+### Pedir resultados
+
+En el proyecto, «Now I want…» pide un resultado (una versión para piano, la partitura de un instrumento o las pistas separadas)
+y la API hace solo los pasos que falten; antes de empezar dice cuáles son y cuánto tardan. «I want to change…» cambia algo ya
+hecho, avisando de lo que sustituye. Se puede pedir con otra cosa en marcha: se pone a la cola. De cada partitura se guarda
+también la versión anterior.
+
+### Tocar con la partitura
+
+«Play along» enseña la línea que toca y la siguiente, con una barra que avanza con la grabación, y suenan las pistas elegidas.
+Empieza marcando un compás entero. Usa el mismo grabado que el PDF, así que los compases están en las mismas líneas.
+
+### Versiones para piano
+
+Con la canción transcrita, «Now I want… › Play it on the piano» genera pistas nuevas para tocarla con un solo piano: se eligen la mano
+derecha, la izquierda, la forma de los acordes, el nivel de dificultad, el tono y el tempo. Los acordes se detectan y van
+cifrados sobre la partitura. El tono también se puede cambiar por separado en el MP3 y en el MIDI y PDF.
+
+La melodía sale de la pista de voz: con coros puede saltar de una voz a otra.
+
+### Compás
+
+Los pulsos y el compás (4/4, 3/4, 6/8, 5/4 o 7/4) se detectan con [beat_this](https://github.com/CPJKU/beat_this), que
+va en el grupo de dependencias `quality`; los pesos se buscan en `MTT_BEAT_THIS_CHECKPOINT` y `Dockerfile.quality` ya los
+trae. Sin ellos los pulsos salen de `librosa` y siempre es 4/4. También se puede elegir a mano al transcribir y al crear
+una versión para piano. Es uno para toda la canción y, ante la duda, 4/4.
+El compás de lo ya transcrito se puede cambiar con «I want to change… › The time signature»: reescribe las pistas desde las notas
+guardadas, en segundos y sin volver a pasar los modelos.
+
+### Imagen de MuScriptor para CPU (opcional)
+
+Incluye además el modelo de piano (`/transcribe/piano`), que `muscriptor serve` a secas no tiene:
+
+```bash
+docker build -t muscriptor-cpu -f services/orchestrator/Dockerfile.muscriptor-cpu .
+docker run -p 127.0.0.1:8222:8222 -e HF_TOKEN -v muscriptor:/models muscriptor-cpu
+```
+
+### Separación con OpenVINO (opcional)
+
+`Dockerfile.quality` con `--build-arg OPENVINO=1` y `MTT_OPENVINO_DEVICE=GPU` (Intel) o `=CPU`. Sin la variable, o si
+algo falla, separa PyTorch como siempre.
+
+### Sin MinIO (opcional)
+
+`MTT_STORAGE_BACKEND=local` y `MTT_LOCAL_STORAGE_PUBLIC_BASE` con la ruta de `/v1/storage` que ve el navegador. API y
+workers tienen que compartir ese directorio.
+
 ## Verificación
 
 ```bash
@@ -162,6 +210,16 @@ Flujo manual por API (ver `/docs` para el contrato completo; omitir el paso 1 cu
 5. `GET /v1/jobs/{job_id}` o SSE autenticado por cookie en `GET /v1/jobs/{job_id}/events`.
 6. `GET /v1/projects/{id}/tracks`, `GET /v1/score-versions/{id}/events`,
    `GET /v1/projects/{id}/exports` (URLs de descarga firmadas).
+
+### Calidad de la partitura
+
+`tests/notation-evaluation` compara la partitura generada con la impresa de la misma obra
+([ASAP](https://github.com/fosfrancesco/asap-dataset), piano clásico):
+
+```bash
+git clone --depth 1 https://github.com/fosfrancesco/asap-dataset /tmp/asap
+uv run python tests/notation-evaluation/evaluate.py /tmp/asap --split dev
+```
 
 ## Variables de entorno
 

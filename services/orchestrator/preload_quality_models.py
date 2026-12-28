@@ -104,6 +104,19 @@ def main() -> None:
             }
         )
 
+    if args.engine == "all":
+        beats = lock["beat_this"]
+        beats_checkpoint = Path("/opt/mtt/models/beat-this") / beats["checkpoint"]
+        download_pinned_asset(
+            beats["checkpoint_url"],
+            beats_checkpoint,
+            size=beats["checkpoint_size"],
+            sha256=beats["checkpoint_sha256"],
+        )
+        resolved.update(
+            {"beat_this": version("beat-this"), "beat_this_checkpoint": str(beats_checkpoint)}
+        )
+
     manifest = {
         "lock": lock,
         "engine": args.engine,

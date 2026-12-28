@@ -131,7 +131,7 @@ export default function LoginPage() {
     };
   }, [config, handleCredential, scriptReady]);
 
-  if (AUTH_DISABLED) return <p>Entering test mode…</p>;
+  if (AUTH_DISABLED) return <p>Loading…</p>;
 
   return (
     <main className="login-shell">

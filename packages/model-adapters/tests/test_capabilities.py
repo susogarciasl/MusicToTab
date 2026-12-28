@@ -18,6 +18,7 @@ def test_quality_separator_fallback_is_explicit_and_truthful(monkeypatch):
 
 
 def test_quality_separator_contract_has_six_stems(monkeypatch):
+    pytest.importorskip("bs_roformer", reason="necesita el grupo de dependencias quality")
     monkeypatch.setattr(registry, "bs_roformer_runtime_available", lambda: True)
     meta = registry.separator_metadata("quality")
     assert meta["model"] == "bs_roformer_sw_6s"

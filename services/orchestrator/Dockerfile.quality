@@ -4,6 +4,15 @@ FROM python:3.12-slim@sha256:2c941e860699f878900b0edc2403613c234d4b32eda3cc9fa70
 RUN apt-get update && apt-get install -y --no-install-recommends libsndfile1 \
     && rm -rf /var/lib/apt/lists/*
 
+# OPENVINO=1 añade la separación con OpenVINO en CPU o GPU de Intel (se activa con MTT_OPENVINO_DEVICE). El driver OpenCL
+# sale de Debian 12: los posteriores ya no admiten las GPU anteriores a la 11.ª generación.
+ARG OPENVINO=
+RUN if [ -n "$OPENVINO" ]; then \
+      echo "deb http://deb.debian.org/debian bookworm main" > /etc/apt/sources.list.d/bookworm.list \
+      && apt-get update && apt-get install -y --no-install-recommends -t bookworm intel-opencl-icd \
+      && rm -rf /var/lib/apt/lists/* /etc/apt/sources.list.d/bookworm.list; \
+    fi
+
 COPY --from=ghcr.io/astral-sh/uv:latest@sha256:e85be844203885286c60ffad8a858d48afb6c5a5c237ca0e67f12e74b8f174b1 /uv /uvx /bin/
 
 WORKDIR /app
@@ -14,7 +23,7 @@ COPY apps/api ./apps/api
 COPY services/orchestrator ./services/orchestrator
 COPY infrastructure/migrations ./infrastructure/migrations
 
-RUN uv sync --frozen --no-dev --group quality
+RUN uv sync --frozen --no-dev --group quality ${OPENVINO:+--group openvino}
 
 ENV PATH="/app/.venv/bin:$PATH" \
     NUMBA_CACHE_DIR=/tmp/numba \
@@ -24,6 +33,8 @@ ENV PATH="/app/.venv/bin:$PATH" \
 # Descarga en build, revisión fijada y checksum obligatorio: el arranque no usa la red.
 RUN python services/orchestrator/preload_quality_models.py \
       --output /opt/mtt/models/quality-model-manifest.json
+
+RUN if [ -n "$OPENVINO" ]; then python -m model_adapters.separation.openvino_runtime; fi
 
 ENV MTT_QUALITY_PROFILE_ENABLED=true \
     MTT_COMPUTE_BACKEND=cpu

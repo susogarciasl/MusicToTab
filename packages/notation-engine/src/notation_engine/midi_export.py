@@ -6,6 +6,8 @@ import math
 import mido
 from music_schema import EventType, MusicalEvent
 
+from notation_engine.quantize import bar_beats
+
 GM_DRUM_MAP: dict[str, int] = {
     "kick": 36,
     "snare": 38,
@@ -61,7 +63,7 @@ GM_PROGRAM: dict[str, int] = {
 DRUM_CHANNEL = 9
 
 
-def _pickup(events: list[MusicalEvent], numerator: int) -> tuple[float, float] | None:
+def _pickup(events: list[MusicalEvent], bar: int) -> tuple[float, float] | None:
     beats = [
         event.beat
         for event in events
@@ -72,12 +74,12 @@ def _pickup(events: list[MusicalEvent], numerator: int) -> tuple[float, float] |
     if not beats:
         return None
     offset = math.floor((min(beats) - 1) * 4) / 4
-    return offset, max(0.0, numerator - offset)
+    return offset, max(0.0, bar - offset)
 
 
 def _global_beat(
     event: MusicalEvent,
-    numerator: int,
+    bar: int,
     pickup: tuple[float, float] | None = None,
 ) -> float | None:
     if event.measure is None or event.beat is None:
@@ -86,8 +88,8 @@ def _global_beat(
         offset, length = pickup
         if event.measure == 0:
             return event.beat - 1 - offset
-        return length + (event.measure - 1) * numerator + (event.beat - 1)
-    return (event.measure - 1) * numerator + (event.beat - 1)
+        return length + (event.measure - 1) * bar + (event.beat - 1)
+    return (event.measure - 1) * bar + (event.beat - 1)
 
 
 def events_to_midi(
@@ -111,9 +113,10 @@ def events_to_midi(
     mid.tracks.append(meta)
 
     beats_per_second = tempo_bpm / 60.0
+    bar = bar_beats(numerator, denominator)
 
     for channel_index, (instrument, events) in enumerate(tracks):
-        pickup = _pickup(events, numerator)
+        pickup = _pickup(events, bar)
         track = mido.MidiTrack()
         track.append(mido.MetaMessage("track_name", name=instrument, time=0))
         is_drums = instrument == "drums"
@@ -132,7 +135,7 @@ def events_to_midi(
         for ev in events:
             if ev.type not in (EventType.NOTE, EventType.DRUM_HIT):
                 continue
-            gb = _global_beat(ev, numerator, pickup) if quantized else None
+            gb = _global_beat(ev, bar, pickup) if quantized else None
             if (
                 gb is not None
                 and ev.notation is not None

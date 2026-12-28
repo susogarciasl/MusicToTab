@@ -11,6 +11,7 @@ export interface PlayerTrackOption {
   label: string;
   revision: number;
   nEvents: number;
+  isArrangement?: boolean;
 }
 
 interface Props {

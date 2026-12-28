@@ -336,7 +336,10 @@ def positions_to_tablature(pos: Position, config: TabConfig) -> dict:
     return {"string": config.string_number(pos.string_index), "fret": pos.fret}
 
 
-STRING_INSTRUMENTS = {"bass", "guitar"}
+def string_family(instrument: str) -> str | None:
+    """`bass` o `guitar` para cualquier variante (`electric_bass`, `lead_guitar`…)."""
+    return next((family for family in ("bass", "guitar") if family in instrument), None)
+
 
 DEFAULT_PRESET = {"bass": "bass4", "guitar": "guitar"}
 
@@ -351,7 +354,7 @@ def config_for(
     """TabConfig a partir de la afinación del usuario o el preset por instrumento (F3.4, F3.7)."""
     if tuning_names:
         return TabConfig.from_names(tuning_names, capo=capo, max_fret=max_fret, prefer=prefer)
-    preset = DEFAULT_PRESET.get(instrument, "guitar")
+    preset = DEFAULT_PRESET.get(string_family(instrument) or "", "guitar")
     return TabConfig.preset(preset, capo=capo, max_fret=max_fret, prefer=prefer)
 
 

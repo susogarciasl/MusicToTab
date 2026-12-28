@@ -59,6 +59,7 @@ class NotationInfo(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     voice: int = Field(default=1, ge=1)
+    staff: int | None = Field(default=None, ge=1, le=2, description="Piano: 1 derecha, 2 izquierda")
     written_duration: WrittenDuration | None = None
     dots: int = Field(default=0, ge=0, le=2)
     tuplet: str | None = None

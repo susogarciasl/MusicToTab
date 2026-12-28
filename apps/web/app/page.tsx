@@ -10,7 +10,7 @@ export default function HomePage() {
       </p>
       <p>
         {AUTH_DISABLED ? (
-          <Link href="/projects">Enter test mode</Link>
+          <Link href="/projects">Enter</Link>
         ) : (
           <>
             <Link href="/login">Sign in with Google</Link> · <Link href="/projects">View projects</Link>

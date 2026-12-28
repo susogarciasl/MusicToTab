@@ -143,7 +143,7 @@ export default function ProjectsPage() {
     if (AUTH_DISABLED) {
       setUser({
         id: "local-test",
-        email: "Test mode",
+        email: "",
         display_name: null,
         avatar_url: null,
         is_admin: false,
@@ -215,7 +215,7 @@ export default function ProjectsPage() {
         { method: "POST" },
         true,
       );
-      router.push(`/projects/${project.id}`);
+      router.push(`/projects/${project.id}?view=prepare&want=1`);
       return true;
     } catch (err) {
       if (createdProjectId) {
@@ -256,9 +256,7 @@ export default function ProjectsPage() {
           <p>One fixed audio source per project. Separate tracks or create transcriptions whenever you need.</p>
         </div>
         <div className="projects-page-session">
-        {AUTH_DISABLED ? (
-          <span>Test mode · authentication disabled</span>
-        ) : (
+        {!AUTH_DISABLED && (
           <div>
             <span>{user.display_name || user.email}</span>
             {user.is_admin && (

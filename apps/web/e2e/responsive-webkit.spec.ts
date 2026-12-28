@@ -26,10 +26,10 @@ test("WebKit conserva escenario MIDI, teclado y exportaciones", async ({ page })
   await installMusicToTabMocks(page);
   await page.goto(`/projects/${PROJECT_ID}?view=midi`);
   await page.locator(".midi-studio").waitFor({ state: "visible" });
-  await expect(page.getByText("Loading MIDI events…")).toBeHidden();
+  await expect(page.getByText("Loading the notes…")).toBeHidden();
   const chips = page.locator(".midi-track-chip");
   if (await chips.first().isVisible()) {
-    await chips.nth(1).getByRole("button", { name: "Acoustic piano" }).click();
+    await chips.nth(1).getByRole("button", { name: "Acoustic piano", exact: true }).click();
     await page.getByRole("button", { name: "Options" }).click();
     await expect(page.getByRole("button", { name: "Download MIDI" })).toBeVisible();
   } else {

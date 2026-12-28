@@ -23,6 +23,7 @@ dependencies = [
     "numpy>=2.1",
     "soundfile>=0.12.1",
     "httpx>=0.28",
+    "python-stretch>=0.3.1",
 ]
 
 [tool.uv.sources]

@@ -1,8 +1,9 @@
 """Esquemas de entrada/salida de la API (§9)."""
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
+from notation_engine import MAX_SEMITONES
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -67,6 +68,22 @@ class UploadResponse(BaseModel):
     expires_in: int
 
 
+class RenditionRequest(BaseModel):
+    # La versión para piano puede estar transportada y el reproductor sumar lo suyo.
+    semitones: int = Field(default=0, ge=-2 * MAX_SEMITONES, le=2 * MAX_SEMITONES)
+    tempo_percent: int = Field(default=100, ge=40, le=120)
+
+
+class RenditionResponse(BaseModel):
+    download_url: str
+
+
+class WaveformResponse(BaseModel):
+    step_seconds: float
+    # dBFS de cada tramo.
+    levels: list[int]
+
+
 class AssetResponse(BaseModel):
     id: str
     kind: str
@@ -117,9 +134,19 @@ class GuitarSeparationRequest(BaseModel):
     audio_asset_id: str
 
 
+Meter = Literal["auto", "4/4", "3/4", "6/8", "5/4", "7/4"]
+
+
 class NotationOptions(BaseModel):
     quantization: Literal["adaptive", "straight", "triplets"] = "adaptive"
     preserve_microtiming: bool = False
+    meter: Meter = "auto"
+
+
+class MeterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    meter: Meter
 
 
 class TranscriptionRequest(BaseModel):
@@ -153,6 +180,8 @@ class JobResponse(BaseModel):
     progress: int
     retries: int
     error: str | None
+    label: str = ""
+    plan: dict[str, Any] | None = None
     estimated_stages: list[str]
     stage_results: dict[str, Any]
     compute_boot_id: str | None = None
@@ -242,6 +271,8 @@ class TrackResponse(BaseModel):
     tuning: list[str] | None
     model_ref: str | None
     versions: list[ScoreVersionResponse]
+    # Versión para piano hecha con unas notas que ya se han cambiado.
+    outdated: bool = False
 
 
 class EventEdit(BaseModel):
@@ -267,8 +298,71 @@ class RegenerateRequest(BaseModel):
     notation: NotationOptions | None = None
 
 
-class ArrangeRequest(BaseModel):
-    difficulty: Literal["basic", "intermediate", "literal"] = "intermediate"
+Semitones = Annotated[int, Field(ge=-MAX_SEMITONES, le=MAX_SEMITONES)]
+
+
+class ArrangementRequest(BaseModel):
+    """Qué toca cada mano, de dónde sale la melodía y con qué dificultad."""
+
+    left: Literal["original", "bass", "root", "octaves", "octaves_chords", "arpeggio"] = (
+        "octaves_chords"
+    )
+    right: Literal["original", "melody", "melody_chords", "chords"] = "melody_chords"
+    chords: Literal["original", "standard", "simple"] = "standard"
+    melody: Literal["none", "voice", "guitar", "voice_guitar"] = "voice"
+    level: Literal["easy", "medium", "hard", "original"] = "medium"
+    semitones: Semitones = 0
+    tempo: Literal["auto", "keep", "half"] = "auto"
+    meter: Meter = "auto"
+    name: str | None = Field(default=None, max_length=200)
+
+
+NoteSource = Literal[
+    "mix", "vocals", "piano", "bass", "drums", "guitar", "lead_guitar", "rhythm_guitar", "other"
+]
+
+
+class WantRequest(BaseModel):
+    """Lo que se quiere conseguir. Los pasos que faltan los calcula la API."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    goal: Literal["piano", "notes", "stems", "meter"]
+    # notes: de dónde salen; de la mezcla vienen todos los instrumentos a la vez.
+    source: NoteSource = "mix"
+    backend: Literal["muscriptor", "high_resolution_piano"] = "muscriptor"
+    meter: Meter = "auto"
+    # stems
+    split_guitars: bool = False
+    # piano
+    arrangement: ArrangementRequest | None = None
+    track_id: str | None = Field(default=None, description="Versión para piano que se cambia")
+    use_vocals: bool = Field(default=True, description="Separar la voz para sacar la melodía")
+    piano_source: Literal["mix", "stem"] = "mix"
+    redo: bool = Field(default=False, description="Repetirlo aunque ya esté hecho")
+
+
+class PlanStep(BaseModel):
+    kind: str
+    label: str
+    status: Literal["done", "queued", "todo"]
+    seconds: int | None = None
+    replaces: list[str] = Field(default_factory=list)
+
+
+class PlanResponse(BaseModel):
+    steps: list[PlanStep]
+    # Ya está todo: solo se haría algo con `redo`.
+    complete: bool
+    # Suma de lo que falta, incluida la cola; None si no hay historial con el que calcularla.
+    seconds: int | None
+    # Con otra cosa en marcha, empieza cuando acabe.
+    waits: bool
+
+
+class WantResponse(BaseModel):
+    plan_id: str | None
+    jobs: list[JobResponse]
 
 
 class ExportRequest(BaseModel):
@@ -276,6 +370,7 @@ class ExportRequest(BaseModel):
     quantized: bool = True
     color_by_confidence: bool = False
     include_tab: bool = True
+    semitones: Semitones = 0
 
 
 class ExportResponse(BaseModel):

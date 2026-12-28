@@ -5,7 +5,7 @@ import uuid
 from typing import Annotated, Any
 
 from arq.connections import ArqRedis
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from mtt_core.jobs import STAGES, JobState
 from mtt_core.models import (
     Export,
@@ -18,7 +18,7 @@ from mtt_core.models import (
 from mtt_core.queues import stage_queue
 from mtt_core.storage import Storage
 from music_schema import MusicalEvent
-from notation_engine import arrange_piano
+from notation_engine import MAX_SEMITONES, bar_timeline
 from observability import current_trace_id, get_logger
 from sqlalchemy import delete, func, or_, select, update
 
@@ -26,12 +26,12 @@ from api.deps import CurrentUser, SessionDep, SettingsDep
 from api.exporting import (
     build_midi_export,
     build_musicxml_export,
+    part_spec_for_version,
     row_to_event,
 )
 from api.queue import get_arq_pool
 from api.routers.projects import OwnedProject
 from api.schemas import (
-    ArrangeRequest,
     EditEventsRequest,
     ExportRequest,
     ExportResponse,
@@ -69,6 +69,16 @@ async def list_tracks(project: OwnedProject, session: SessionDep):
         )
     ).all()
     result: list[TrackResponse] = []
+    # Las notas de batería no entran en una versión para piano.
+    notes_at = await session.scalar(
+        select(func.max(ScoreVersion.created_at))
+        .join(Track, Track.id == ScoreVersion.track_id)
+        .where(
+            Track.project_id == project.id,
+            Track.source_type.like("transcription%"),
+            Track.instrument != "drums",
+        )
+    )
     for t in tracks:
         versions = (
             await session.scalars(
@@ -90,7 +100,8 @@ async def list_tracks(project: OwnedProject, session: SessionDep):
                     revision=v.revision,
                     parent_id=str(v.parent_id) if v.parent_id else None,
                     created_by=v.created_by,
-                    parameters=v.parameters,
+                    # La rejilla de pulsos ocupa mucho y se pide aparte (`/timeline`).
+                    parameters={k: p for k, p in (v.parameters or {}).items() if k != "grid"},
                     job_id=str(v.job_id) if v.job_id else None,
                     created_at=v.created_at,
                     n_events=int(n or 0),
@@ -106,6 +117,12 @@ async def list_tracks(project: OwnedProject, session: SessionDep):
                 tuning=t.tuning,
                 model_ref=t.model_ref,
                 versions=items,
+                outdated=bool(
+                    t.source_type == "arrangement"
+                    and versions
+                    and notes_at is not None
+                    and versions[-1].created_at < notes_at
+                ),
             )
         )
     return result
@@ -209,7 +226,7 @@ async def delete_track(track: OwnedTrack, session: SessionDep, storage: StorageD
     log.info("track.deleted", track_id=str(track.id), versions=len(version_ids))
 
 
-def _event_row(ev: MusicalEvent, version_id: uuid.UUID, track_id: uuid.UUID) -> MusicalEventRow:
+def event_row(ev: MusicalEvent, version_id: uuid.UUID, track_id: uuid.UUID) -> MusicalEventRow:
     return MusicalEventRow(
         score_version_id=version_id,
         track_id=track_id,
@@ -231,105 +248,6 @@ def _event_row(ev: MusicalEvent, version_id: uuid.UUID, track_id: uuid.UUID) -> 
         provenance=ev.provenance.model_dump(mode="json", exclude_none=True)
         if ev.provenance
         else None,
-    )
-
-
-@router.post(
-    "/tracks/{track_id}/arrange", status_code=status.HTTP_201_CREATED, response_model=TrackResponse
-)
-async def arrange_from_track(body: ArrangeRequest, track: OwnedTrack, session: SessionDep):
-    """Genera un arreglo de piano a partir de una pista de bajo (§7.5, F3.11-F3.13).
-
-    Crea una **pista distinta** con `source_type="arrangement"` (decisión creativa, no
-    transcripción), con procedencia propia. La dificultad controla la densidad (F3.12)."""
-    if (track.source_instrument or track.instrument) != "bass":
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_CONTENT,
-            "The piano arrangement must be generated from a bass track",
-        )
-    version = await session.scalar(
-        select(ScoreVersion)
-        .where(ScoreVersion.track_id == track.id)
-        .order_by(ScoreVersion.revision.desc())
-    )
-    if version is None:
-        raise HTTPException(status.HTTP_409_CONFLICT, "The bass track has no versions")
-    rows = (
-        await session.scalars(
-            select(MusicalEventRow).where(MusicalEventRow.score_version_id == version.id)
-        )
-    ).all()
-    bass_events = [row_to_event(r) for r in rows]
-
-    params = version.parameters or {}
-    key_info = params.get("key") or {}
-    key = (key_info.get("tonic") or "C", key_info.get("mode") or "major")
-
-    arr_track = Track(
-        project_id=track.project_id,
-        source_instrument="piano",
-        instrument="piano",
-        source_type="arrangement",
-        model_ref="arranger-fast",
-    )
-    session.add(arr_track)
-    await session.flush()
-    arr_events = arrange_piano(
-        bass_events,
-        str(arr_track.id),
-        key=key,
-        difficulty=body.difficulty,
-        numerator=int(params.get("numerator", 4)),
-        tempo_bpm=float(params.get("tempo_bpm", 120.0)),
-    )
-    arr_version = ScoreVersion(
-        track_id=arr_track.id,
-        revision=1,
-        created_by="system",
-        parameters={
-            "source": "arrangement",
-            "from_track": str(track.id),
-            "difficulty": body.difficulty,
-            "tempo_bpm": params.get("tempo_bpm", 120.0),
-            "numerator": params.get("numerator", 4),
-            "denominator": params.get("denominator", 4),
-            "key": key_info,
-        },
-    )
-    session.add(arr_version)
-    await session.flush()
-    session.add_all(_event_row(e, arr_version.id, arr_track.id) for e in arr_events)
-    await session.commit()
-    await session.refresh(arr_track)
-    log.info(
-        "arrangement.created",
-        from_track=str(track.id),
-        track=str(arr_track.id),
-        difficulty=body.difficulty,
-        n_events=len(arr_events),
-    )
-
-    n = len([e for e in arr_events if e.type.value == "note"])
-    return TrackResponse(
-        id=str(arr_track.id),
-        source_instrument=arr_track.source_instrument,
-        instrument="piano",
-        display_name=arr_track.display_name,
-        source_type="arrangement",
-        tuning=None,
-        model_ref="arranger-fast",
-        versions=[
-            ScoreVersionResponse(
-                id=str(arr_version.id),
-                revision=1,
-                parent_id=None,
-                created_by="system",
-                parameters=arr_version.parameters,
-                job_id=None,
-                created_at=arr_version.created_at,
-                n_events=n,
-            )
-        ],
     )
 
 
@@ -394,6 +312,7 @@ async def get_musicxml(
     session: SessionDep,
     color_by_confidence: bool = False,
     include_tab: bool = True,
+    semitones: Annotated[int, Query(ge=-MAX_SEMITONES, le=MAX_SEMITONES)] = 0,
 ) -> Response:
     """Renderiza el MusicXML de una versión bajo demanda para el visor/editor (F2.4, F2.6)."""
     version, project = owned
@@ -403,8 +322,23 @@ async def get_musicxml(
         title=project.title,
         color_by_confidence=color_by_confidence,
         include_tab=include_tab,
+        semitones=semitones,
     )
     return Response(content=xml, media_type="application/vnd.recordare.musicxml+xml")
+
+
+@router.get("/score-versions/{score_version_id}/timeline")
+async def get_timeline(owned: OwnedVersion, session: SessionDep) -> dict[str, Any]:
+    """Cuándo suena en la grabación cada compás impreso, para tocar con la partitura delante."""
+    version, _ = owned
+    params = version.parameters or {}
+    spec = await part_spec_for_version(session, version)
+    # Una nota editada puede cambiar de sitio, pero los pulsos siguen siendo los de la canción.
+    return {
+        "score_version_id": str(version.id),
+        "semitones": int((params.get("arrangement") or {}).get("semitones") or 0),
+        **bar_timeline(spec, params.get("grid"), exact=params.get("source") == "arrangement"),
+    }
 
 
 @router.patch("/score-versions/{score_version_id}/events", response_model=ScoreVersionResponse)
@@ -563,7 +497,7 @@ async def restore_version(
             select(MusicalEventRow).where(MusicalEventRow.score_version_id == source.id)
         )
     ).all()
-    session.add_all(_event_row(row_to_event(row), restored.id, source.track_id) for row in rows)
+    session.add_all(event_row(row_to_event(row), restored.id, source.track_id) for row in rows)
     await session.commit()
     await session.refresh(restored)
     log.info(
@@ -711,6 +645,7 @@ async def create_export(
             title=project.title,
             color_by_confidence=body.color_by_confidence,
             include_tab=body.include_tab,
+            semitones=body.semitones,
         )
         data = xml.encode("utf-8")
         mime = "application/vnd.recordare.musicxml+xml"
@@ -724,6 +659,7 @@ async def create_export(
             numerator=int(params.get("numerator", 4)),
             denominator=int(params.get("denominator", 4)),
             quantized=body.quantized,
+            semitones=body.semitones,
         )
         mime = "audio/midi"
         ext = "mid"

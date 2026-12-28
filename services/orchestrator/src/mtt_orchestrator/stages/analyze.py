@@ -3,13 +3,17 @@
 import asyncio
 from typing import Any
 
+from model_adapters.analysis import neural_beats
 from model_adapters.analysis.harmony import estimate_key
 from model_adapters.analysis.rhythm import MODEL_VERSION, analyze_rhythm
 from model_adapters.audio import load_audio
 from mtt_core.jobs import InvalidInputError
+from observability import get_logger
 
 from mtt_orchestrator.pipeline import StageContext, StageSpec, register_stage
 from mtt_orchestrator.stages.common import download_asset, get_asset, object_key, put_json
+
+log = get_logger("orchestrator.analyze")
 
 ANALYSIS_SR = 22050
 MIN_RHYTHM_STEM_ENERGY_RATIO = 0.001
@@ -26,7 +30,8 @@ async def key_inputs(ctx: StageContext) -> dict[str, Any]:
         "transcription_engine": transcription_engine(ctx),
         "separation_profile": separation_profile(ctx),
         "model_version": MODEL_VERSION,
-        "version": "analyze-2-rhythm-source",
+        "beats": neural_beats.MODEL_NAME if neural_beats.available() else "librosa",
+        "version": "analyze-3-meter",
     }
 
 
@@ -54,9 +59,17 @@ def _analyze(mix_path: str, rhythm_path: str | None, rhythm_source: str) -> dict
     rhythm_audio = None
     if rhythm_path:
         rhythm_audio, _ = load_audio(rhythm_path, target_sr=ANALYSIS_SR, mono=True)
-    rhythm = analyze_rhythm(
-        mix[0], sr, percussive=rhythm_audio[0] if rhythm_audio is not None else None
-    )
+    rhythm = None
+    if neural_beats.available():
+        try:
+            rhythm = neural_beats.analyze_beats(mix[0], sr)
+            rhythm_source = "mix"
+        except Exception as exc:  # sin compás detectado, pero la transcripción sigue
+            log.warning("analyze.neural_beats_failed", error=str(exc))
+    if rhythm is None:
+        rhythm = analyze_rhythm(
+            mix[0], sr, percussive=rhythm_audio[0] if rhythm_audio is not None else None
+        )
     if len(rhythm.beats) < 2:
         raise InvalidInputError("No beats were detected: the audio has no analyzable rhythm")
     key = estimate_key(mix[0], sr)

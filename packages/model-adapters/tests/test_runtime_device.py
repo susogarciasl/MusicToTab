@@ -7,6 +7,7 @@ from model_adapters.runtime_device import (
 
 
 def test_cpu_is_the_explicit_local_default(monkeypatch):
+    pytest.importorskip("torch", reason="necesita el grupo de dependencias quality")
     monkeypatch.delenv("MTT_COMPUTE_BACKEND", raising=False)
     assert configured_compute_backend() == "cpu"
     assert torch_device_info()["type"] == "cpu"

@@ -69,6 +69,7 @@ test("anuncia pérdida y recuperación de conexión", async ({ page }, testInfo)
   test.skip(testInfo.project.name !== "phone-reference", "Flujo de red único");
   await installMusicToTabMocks(page);
   await page.goto(`/projects/${PROJECT_ID}?view=audio`);
+  await page.locator(".audio-mixer").waitFor({ state: "visible" });
   await page.evaluate(() => window.dispatchEvent(new Event("offline")));
   await expect(page.getByRole("status").filter({ hasText: "Offline" })).toBeVisible();
   await expect(page.locator(".status-chip").filter({ hasText: "OFFLINE" })).toHaveCount(1);
@@ -82,8 +83,8 @@ test("respeta movimiento reducido y refluye en el equivalente a zoom 200%", asyn
   await installMusicToTabMocks(page);
   await page.setViewportSize({ width: 683, height: 384 });
   await page.goto(`/projects/${PROJECT_ID}?view=midi`);
-  await expect(page.getByText("Loading MIDI events…")).toBeHidden();
-  await page.locator(".midi-track-chip").nth(1).getByRole("button", { name: "Acoustic piano" }).click();
+  await expect(page.getByText("Loading the notes…")).toBeHidden();
+  await page.locator(".midi-track-chip").nth(1).getByRole("button", { name: "Acoustic piano", exact: true }).click();
   const motion = await page.locator(".studio-piano-key").first().evaluate((element) => ({
     transition: getComputedStyle(element).transitionDuration,
     animation: getComputedStyle(element).animationDuration,

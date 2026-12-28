@@ -25,6 +25,7 @@ mtt-notation-engine = { workspace = true }
 mtt-music-schema = { workspace = true }
 mtt-observability = { workspace = true }
 torch = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
@@ -58,7 +59,11 @@ quality = [
     "torch>=2.2",
     "bs-roformer-infer==0.1.5",
     "melband-roformer-infer==0.1.5",
+    "beat-this==1.1.0",
+    "torchaudio>=2.11",
 ]
+# Opcional: separar con OpenVINO en CPU o GPU de Intel (MTT_OPENVINO_DEVICE). Sin él, PyTorch.
+openvino = ["openvino>=2026.0"]
 # Imágenes GPU de fase 4: cada runtime instala sólo su backend neuronal. `quality` se conserva
 # para el entorno local CPU y para compatibilidad con la imagen monolítica de rollback.
 separation-gpu = [

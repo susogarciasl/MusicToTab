@@ -3,6 +3,8 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch } from "../lib/api";
 import { useModalFocusTrap } from "../lib/modal-focus";
+import { SongAudio, takeStage, type AskRendition } from "../lib/song-audio";
+import { waveformBars, type Waveform } from "../lib/waveforms";
 
 export interface AudioMixerTrack {
   id: string;
@@ -24,9 +26,19 @@ interface Mp3ExportResponse {
 
 interface Props {
   tracks: AudioMixerTrack[];
+  /** Lo que suena cada pista, para dibujarla. */
+  waveforms?: Map<string, Waveform>;
+  /** Lo que dura la canción. */
+  duration?: number | null;
+  /** Enlace nuevo de una pista, si el que había ha caducado. */
+  freshUrl?: (trackId: string) => Promise<string | null>;
+  /** Enlace de una pista en otro tono. */
+  askRendition?: AskRendition;
   mixExportUrl?: string;
-  transcriptionSourceId?: string | null;
-  transcriptionDisabled?: boolean;
+  /** Otra cosa está sonando: calla sin perder la posición. */
+  silenced?: boolean;
+  /** Lo que se oye ahora, con su volumen. */
+  onMixChange?: (mix: Map<string, number>) => void;
   onSelectTranscription?: (
     track: AudioMixerTrack,
     backend: TrackTranscriptionBackend,
@@ -34,17 +46,15 @@ interface Props {
   onSplitGuitars?: (track: AudioMixerTrack) => void;
 }
 
-interface AudioGraphTrack {
-  source: MediaElementAudioSourceNode;
-  gain: GainNode;
-}
-
-type SignalsmithStretchNode = import("signalsmith-stretch").SignalsmithStretchNode;
-
 const SPECTRUM_BANDS = 64;
 const SPECTRUM_MIN_HZ = 40;
 const SPECTRUM_MAX_HZ = 16_000;
-const PITCH_TONALITY_LIMIT_HZ = 8_000;
+const WAVEFORM_BARS = 104;
+const DEFAULT_VOLUME = 0.86;
+/** Al arrastrar la posición no se vuelve a empezar en cada paso. */
+const SETTLE_MS = 140;
+/** Cada tono nuevo lo prepara el servidor: se espera a que se elija uno. */
+const PITCH_SETTLE_MS = 500;
 
 function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds)) return "0:00.0";
@@ -53,33 +63,25 @@ function formatTime(seconds: number): string {
   return `${minutes}:${(safe % 60).toFixed(1).padStart(4, "0")}`;
 }
 
-function seedFor(value: string): number {
-  return [...value].reduce((seed, character) => (seed * 31 + character.charCodeAt(0)) % 997, 17);
-}
-
 function TrackWaveform({
   track,
+  waveform,
   position,
   duration,
   onSeek,
 }: {
   track: AudioMixerTrack;
+  waveform?: Waveform;
   position: number;
   duration: number;
   onSeek: (value: number) => void;
 }) {
-  const seed = seedFor(track.id);
+  const bars = useMemo(() => waveformBars(waveform, WAVEFORM_BARS), [waveform]);
   return (
     <div className="mini-waveform">
       <span aria-hidden="true">
-        {Array.from({ length: 52 }, (_, index) => (
-          <i
-            key={index}
-            style={{
-              height: `${18 + ((seed * (index + 5) + index * index * 13) % 76)}%`,
-              background: track.color,
-            }}
-          />
+        {bars.map((height, index) => (
+          <i key={index} style={{ height: `${Math.max(4, height * 94)}%`, background: track.color }} />
         ))}
         <b style={{ left: `${duration > 0 ? (position / duration) * 100 : 0}%` }} />
       </span>
@@ -98,36 +100,39 @@ function TrackWaveform({
 
 export default function AudioStemMixer({
   tracks,
+  waveforms,
+  duration: songDuration,
+  freshUrl,
+  askRendition,
   mixExportUrl,
-  transcriptionSourceId = null,
-  transcriptionDisabled = false,
+  silenced = false,
+  onMixChange,
   onSelectTranscription,
   onSplitGuitars,
 }: Props) {
-  const audioRefs = useRef(new Map<string, HTMLAudioElement>());
-  const audioContextRef = useRef<AudioContext | null>(null);
-  const analyserRef = useRef<AnalyserNode | null>(null);
-  const mixBusRef = useRef<GainNode | null>(null);
-  const pitchNodeRef = useRef<SignalsmithStretchNode | null>(null);
-  const pitchLatencyRef = useRef(0);
-  const pitchSemitonesRef = useRef(0);
-  const audioGraphRef = useRef(new Map<string, AudioGraphTrack>());
+  const audioRef = useRef<SongAudio | null>(null);
+  const settleRef = useRef(0);
   const frequencyDataRef = useRef<Float32Array<ArrayBuffer> | null>(null);
   const spectrumCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const animationRef = useRef<number | null>(null);
   const lastUiUpdateRef = useRef(0);
+  /** Se ha pulsado Play y no se ha parado, aunque aún se estén cargando las pistas. */
+  const wantedRef = useRef(false);
   const positionRef = useRef(0);
   const selectedRef = useRef(new Set(tracks.filter((track) => track.defaultSelected).map((track) => track.id)));
-  const effectiveIdsRef = useRef(new Set(selectedRef.current));
-  const volumesRef = useRef<Record<string, number>>({});
+  const stemsBeforeMixRef = useRef<Set<string> | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set(selectedRef.current));
   const [muted, setMuted] = useState<Set<string>>(new Set());
   const [solo, setSolo] = useState<Set<string>>(new Set());
   const [volumes, setVolumes] = useState<Record<string, number>>({});
   const [playing, setPlaying] = useState(false);
   const [position, setPosition] = useState(0);
-  const [duration, setDuration] = useState(0);
+  const [readDuration, setReadDuration] = useState(0);
+  const duration = songDuration || readDuration;
   const [pitchSemitones, setPitchSemitones] = useState(0);
+  const pitchRef = useRef(0);
+  const pitchTimerRef = useRef(0);
+  const [changingKey, setChangingKey] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [exporting, setExporting] = useState<string | null>(null);
   const [exportingMix, setExportingMix] = useState(false);
@@ -140,6 +145,10 @@ export default function AudioStemMixer({
   const trackSheetRef = useModalFocusTrap<HTMLElement>(openTrackMenu !== null, () => setOpenTrackMenu(null));
 
   const signature = tracks.map((track) => track.id).join("|");
+  const tracksRef = useRef(tracks);
+  tracksRef.current = tracks;
+  const freshUrlRef = useRef(freshUrl);
+  freshUrlRef.current = freshUrl;
 
   function transcriptionBackendFor(track: AudioMixerTrack): TrackTranscriptionBackend {
     return track.stemName === "piano"
@@ -172,6 +181,12 @@ export default function AudioStemMixer({
     return [...selected].filter((id) => !muted.has(id) && (!soloed || solo.has(id)));
   }, [muted, selected, solo]);
 
+  /** Lo que se oye, con su volumen. */
+  const mix = useMemo(
+    () => new Map(effectiveIds.map((id) => [id, volumes[id] ?? DEFAULT_VOLUME])),
+    [effectiveIds, volumes],
+  );
+
   const paintSpectrum = useCallback((active: boolean) => {
     const canvas = spectrumCanvasRef.current;
     if (!canvas) return;
@@ -191,7 +206,7 @@ export default function AudioStemMixer({
     drawing.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
     drawing.clearRect(0, 0, width, height);
 
-    const analyser = analyserRef.current;
+    const analyser = audioRef.current?.analyser;
     if (!active || !analyser) return;
     let frequencyData = frequencyDataRef.current;
     if (!frequencyData || frequencyData.length !== analyser.frequencyBinCount) {
@@ -202,7 +217,7 @@ export default function AudioStemMixer({
     }
     analyser.getFloatFrequencyData(frequencyData);
 
-    const sampleRate = audioContextRef.current?.sampleRate ?? 44_100;
+    const sampleRate = analyser.context.sampleRate;
     const binWidth = sampleRate / analyser.fftSize;
     const frequencyRatio = SPECTRUM_MAX_HZ / SPECTRUM_MIN_HZ;
     const bandSlot = width / SPECTRUM_BANDS;
@@ -241,84 +256,6 @@ export default function AudioStemMixer({
     }
   }, []);
 
-  const syncAudioGraph = useCallback(() => {
-    const context = audioContextRef.current;
-    if (!context) return;
-    for (const [id, graph] of audioGraphRef.current) {
-      const target = effectiveIdsRef.current.has(id) ? (volumesRef.current[id] ?? 0.86) : 0;
-      graph.gain.gain.setTargetAtTime(target, context.currentTime, 0.012);
-    }
-  }, []);
-
-  const ensureAudioGraph = useCallback(async () => {
-    let context = audioContextRef.current;
-    if (!context) {
-      context = new AudioContext();
-      const analyser = context.createAnalyser();
-      analyser.fftSize = 4096;
-      analyser.minDecibels = -95;
-      analyser.maxDecibels = -12;
-      analyser.smoothingTimeConstant = 0.42;
-      audioContextRef.current = context;
-      analyserRef.current = analyser;
-    }
-    const analyser = analyserRef.current;
-    if (!analyser) return;
-
-    let mixBus = mixBusRef.current;
-    if (!mixBus) {
-      mixBus = context.createGain();
-      mixBusRef.current = mixBus;
-    }
-
-    if (!pitchNodeRef.current) {
-      if (!context.audioWorklet) {
-        throw new Error("This browser cannot shift audio pitch in real time.");
-      }
-      const { default: createSignalsmithStretch } = await import("signalsmith-stretch");
-      const pitchNode = await createSignalsmithStretch(context, {
-        numberOfInputs: 1,
-        numberOfOutputs: 1,
-        outputChannelCount: [2],
-        channelCount: 2,
-        channelCountMode: "explicit",
-      });
-      await pitchNode.configure({ preset: "default", splitComputation: true });
-      pitchLatencyRef.current = await pitchNode.latency();
-      mixBus.connect(pitchNode);
-      pitchNode.connect(analyser);
-      analyser.connect(context.destination);
-      await pitchNode.start({
-        active: true,
-        output: context.currentTime,
-        rate: 1,
-        semitones: pitchSemitonesRef.current,
-        tonalityHz: PITCH_TONALITY_LIMIT_HZ,
-        formantSemitones: 0,
-        formantCompensation: true,
-        formantBaseHz: 0,
-      });
-      pitchNodeRef.current = pitchNode;
-    }
-
-    for (const [id, audio] of audioRefs.current) {
-      if (audioGraphRef.current.has(id)) continue;
-      const source = context.createMediaElementSource(audio);
-      const gain = context.createGain();
-      source.connect(gain);
-      gain.connect(mixBus);
-      audioGraphRef.current.set(id, { source, gain });
-    }
-    syncAudioGraph();
-    if (context.state === "suspended") await context.resume();
-  }, [syncAudioGraph]);
-
-  useEffect(() => {
-    effectiveIdsRef.current = new Set(effectiveIds);
-    volumesRef.current = volumes;
-    syncAudioGraph();
-  }, [effectiveIds, syncAudioGraph, volumes]);
-
   const stopAnimation = useCallback(() => {
     if (animationRef.current !== null) {
       window.cancelAnimationFrame(animationRef.current);
@@ -326,146 +263,162 @@ export default function AudioStemMixer({
     }
   }, []);
 
-  const haltAudioElements = useCallback(() => {
-    for (const audio of audioRefs.current.values()) audio.pause();
-  }, []);
+  const pause = useCallback(() => {
+    wantedRef.current = false;
+    window.clearTimeout(settleRef.current);
+    audioRef.current?.stop();
+    stopAnimation();
+    paintSpectrum(false);
+    setPlaying(false);
+  }, [paintSpectrum, stopAnimation]);
 
   const animate = useCallback(() => {
-    const master = audioRefs.current.values().next().value;
-    if (effectiveIdsRef.current.size === 0 || !master) {
-      haltAudioElements();
-      setPlaying(false);
-      paintSpectrum(false);
-      animationRef.current = null;
-      return;
-    }
-    const current = master.currentTime;
+    animationRef.current = window.requestAnimationFrame(animate);
+    const audio = audioRef.current;
+    // Cargando, o recolocándose: la posición es la que se ha pedido.
+    if (!audio?.playing) return;
+    const current = Math.max(positionRef.current, audio.position);
     positionRef.current = current;
     if (performance.now() - lastUiUpdateRef.current > 45) {
       setPosition(current);
       lastUiUpdateRef.current = performance.now();
     }
-    for (const audio of audioRefs.current.values()) {
-      if (audio !== master && Math.abs(audio.currentTime - current) > 0.05) {
-        audio.currentTime = Math.min(
-          current,
-          Number.isFinite(audio.duration) ? Math.max(0, audio.duration - 0.01) : current,
-        );
-      }
-    }
     paintSpectrum(true);
-    if (master.ended || (duration > 0 && current >= duration - 0.03)) {
-      haltAudioElements();
-      setPlaying(false);
-      paintSpectrum(false);
-      animationRef.current = null;
-      return;
-    }
-    animationRef.current = window.requestAnimationFrame(animate);
-  }, [duration, haltAudioElements, paintSpectrum]);
-
-  const pause = useCallback(() => {
-    haltAudioElements();
-    stopAnimation();
-    paintSpectrum(false);
-    setPlaying(false);
-  }, [haltAudioElements, paintSpectrum, stopAnimation]);
+    const end = duration || audio.duration;
+    if (end > 0 && current >= end - 0.03) pause();
+  }, [duration, paintSpectrum, pause]);
 
   useEffect(() => {
-    paintSpectrum(false);
-    const audioGraph = audioGraphRef.current;
-    return () => {
-      pause();
-      for (const graph of audioGraph.values()) {
-        graph.source.disconnect();
-        graph.gain.disconnect();
-      }
-      audioGraph.clear();
-      pitchNodeRef.current?.disconnect();
-      mixBusRef.current?.disconnect();
-      analyserRef.current?.disconnect();
-      const context = audioContextRef.current;
-      audioContextRef.current = null;
-      analyserRef.current = null;
-      mixBusRef.current = null;
-      pitchNodeRef.current = null;
-      pitchLatencyRef.current = 0;
-      if (context && context.state !== "closed") void context.close();
-    };
-  }, [paintSpectrum, pause]);
+    if (silenced) pause();
+  }, [pause, silenced]);
 
-  async function play() {
+  useEffect(() => {
+    onMixChange?.(mix);
+    // Sin nada que oír no hay nada en marcha.
+    if (mix.size === 0) pause();
+    audioRef.current?.setMix(mix);
+  }, [mix, onMixChange, pause]);
+
+  useEffect(() => {
+    const audio = new SongAudio(tracksRef.current, {
+      freshUrl: async (id) => (await freshUrlRef.current?.(id)) ?? null,
+      askRendition,
+      semitones: pitchRef.current,
+      onInterrupted: pause,
+      onError: (caught) => setError(caught.message),
+    });
+    audioRef.current = audio;
+    return () => {
+      window.clearTimeout(pitchTimerRef.current);
+      pause();
+      audio.close();
+      audioRef.current = null;
+    };
+  }, [pause, askRendition, signature]);
+
+  /** Empieza por donde esté la posición. */
+  async function start() {
+    const audio = audioRef.current;
+    if (!audio) return;
+    takeStage(pause);
+    wantedRef.current = true;
+    setPlaying(true);
+    stopAnimation();
+    animationRef.current = window.requestAnimationFrame(animate);
+    setChangingKey(pitchRef.current !== 0);
+    try {
+      void audio.setRendition({ semitones: pitchRef.current });
+      audio.setMix(mix);
+      if (await audio.play({ from: positionRef.current })) setReadDuration(audio.duration);
+    } catch (caught) {
+      pause();
+      setError(caught instanceof Error ? caught.message : "Could not start audio playback");
+    } finally {
+      setChangingKey(false);
+    }
+  }
+
+  function play() {
     setError(null);
     if (effectiveIds.length === 0) {
       setError("Select at least one audible track.");
       return;
     }
-    stopAnimation();
-    effectiveIdsRef.current = new Set(effectiveIds);
-    volumesRef.current = volumes;
-    try {
-      await ensureAudioGraph();
-      // Keep every media element on the same clock. Selection, mute and solo are applied at
-      // the GainNode, because pausing one track makes it rejoin the mix late.
-      const playable = [...audioRefs.current.values()];
-      for (const audio of playable) {
-        const lastPlayablePosition = Number.isFinite(audio.duration)
-          ? Math.max(0, audio.duration - 0.01)
-          : positionRef.current;
-        audio.currentTime = Math.min(positionRef.current, lastPlayablePosition);
-      }
-      await Promise.all(playable.map((audio) => audio.play()));
-      setPlaying(true);
-      animationRef.current = window.requestAnimationFrame(animate);
-    } catch (caught) {
-      pause();
-      setError(caught instanceof Error ? caught.message : "Could not start audio playback");
-    }
+    if (duration > 0 && positionRef.current >= duration - 0.05) positionRef.current = 0;
+    void start();
   }
 
   function stop() {
     pause();
     positionRef.current = 0;
     setPosition(0);
-    for (const audio of audioRefs.current.values()) audio.currentTime = 0;
   }
+
+  const startRef = useRef(start);
+  useEffect(() => {
+    startRef.current = start;
+  });
 
   function seek(next: number) {
     const target = Math.max(0, Math.min(duration, next));
+    audioRef.current?.stop();
     positionRef.current = target;
     setPosition(target);
-    for (const audio of audioRefs.current.values()) {
-      if (Number.isFinite(audio.duration)) audio.currentTime = Math.min(target, Math.max(0, audio.duration - 0.01));
-    }
+    window.clearTimeout(settleRef.current);
+    if (!wantedRef.current) return;
+    settleRef.current = window.setTimeout(() => void startRef.current(), SETTLE_MS);
   }
 
   function changePitch(next: number) {
     const semitones = Math.max(-6, Math.min(6, Math.round(next)));
-    pitchSemitonesRef.current = semitones;
     setPitchSemitones(semitones);
-    const context = audioContextRef.current;
-    const pitchNode = pitchNodeRef.current;
-    if (!context || !pitchNode) return;
-    void pitchNode
-      .schedule({
-        active: true,
-        output: context.currentTime + pitchLatencyRef.current,
-        rate: 1,
-        semitones,
-        tonalityHz: PITCH_TONALITY_LIMIT_HZ,
-        formantSemitones: 0,
-        formantCompensation: true,
-        formantBaseHz: 0,
-      })
-      .catch(() => setError("Could not apply the requested pitch shift."));
+    pitchRef.current = semitones;
+    window.clearTimeout(pitchTimerRef.current);
+    pitchTimerRef.current = window.setTimeout(() => void applyPitch(semitones), PITCH_SETTLE_MS);
+  }
+
+  async function applyPitch(semitones: number) {
+    setError(null);
+    setChangingKey(wantedRef.current);
+    try {
+      await audioRef.current?.setRendition({ semitones });
+    } catch {
+      setError("Could not apply the requested pitch shift.");
+    }
+    // Si ya se ha pedido otro, el aviso es suyo.
+    if (pitchRef.current === semitones) setChangingKey(false);
   }
 
   function toggleSelected(id: string) {
-    const next = new Set(selectedRef.current);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
+    const kindOf = new Map(tracks.map((track) => [track.id, track.kind]));
+    const isMix = kindOf.get(id) === "mix";
+    let next = new Set(selectedRef.current);
+    if (next.has(id)) {
+      next.delete(id);
+      // Al quitar el original vuelven las pistas que había.
+      if (isMix && stemsBeforeMixRef.current) next = new Set(stemsBeforeMixRef.current);
+    } else if (isMix) {
+      // El original ya contiene todas las pistas: a la vez sonarían dobles y desfasadas.
+      stemsBeforeMixRef.current = next.size > 0 ? next : null;
+      next = new Set([id]);
+    } else {
+      next = new Set([...next].filter((other) => kindOf.get(other) !== "mix"));
+      next.add(id);
+    }
     selectedRef.current = next;
     setSelected(new Set(next));
+    setSolo((current) => new Set([...current].filter((soloed) => next.has(soloed))));
+  }
+
+  function toggleSolo(id: string) {
+    const enabling = !solo.has(id);
+    if (enabling && !selectedRef.current.has(id)) toggleSelected(id);
+    setSolo((current) => {
+      const next = new Set(current);
+      if (enabling) next.add(id);
+      else next.delete(id);
+      return next;
+    });
   }
 
   function toggleSet(id: string, current: Set<string>, setter: (value: Set<string>) => void) {
@@ -475,20 +428,32 @@ export default function AudioStemMixer({
     setter(next);
   }
 
+  const pitchSuffix =
+    pitchSemitones === 0 ? "" : ` (${pitchSemitones > 0 ? "+" : ""}${pitchSemitones})`;
+
   async function exportMp3(track: AudioMixerTrack) {
     if (!track.mp3ExportUrl) return;
     setError(null);
     setExporting(track.id);
     try {
+      const transposed = pitchSemitones !== 0 && mixExportUrl;
       const exported = await apiFetch<Mp3ExportResponse>(
-        track.mp3ExportUrl,
-        { method: "POST" },
+        transposed ? mixExportUrl : track.mp3ExportUrl,
+        {
+          method: "POST",
+          ...(transposed && {
+            body: JSON.stringify({
+              tracks: [{ audio_asset_id: track.id, volume: 1 }],
+              semitones: pitchSemitones,
+            }),
+          }),
+        },
         true,
       );
       if (!exported.download_url) throw new Error("The MP3 download is not available");
       const link = document.createElement("a");
       link.href = exported.download_url;
-      link.download = `${track.label}.mp3`;
+      link.download = `${track.label}${pitchSuffix}.mp3`;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -502,14 +467,17 @@ export default function AudioStemMixer({
   async function exportSelectedMix() {
     if (!mixExportUrl) return;
     const audible = new Set(effectiveIds);
-    const mixTracks = tracks
-      .filter((track) => track.kind === "stem" && audible.has(track.id))
+    const audibleTracks = tracks.filter((track) => audible.has(track.id));
+    // El original suena solo: ya contiene todos los stems.
+    const onlyOriginal = audibleTracks.length === 1 && audibleTracks[0].kind === "mix";
+    const mixTracks = audibleTracks
+      .filter((track) => onlyOriginal || track.kind === "stem")
       .map((track) => ({
         audio_asset_id: track.id,
-        volume: volumes[track.id] ?? 0.86,
+        volume: volumes[track.id] ?? DEFAULT_VOLUME,
       }));
     if (mixTracks.length === 0) {
-      setError("Select at least one audible separated track to export the mix.");
+      setError("Select at least one audible track to export the mix.");
       return;
     }
     setError(null);
@@ -519,14 +487,14 @@ export default function AudioStemMixer({
         mixExportUrl,
         {
           method: "POST",
-          body: JSON.stringify({ tracks: mixTracks }),
+          body: JSON.stringify({ tracks: mixTracks, semitones: pitchSemitones }),
         },
         true,
       );
       if (!exported.download_url) throw new Error("The mixed MP3 download is not available");
       const link = document.createElement("a");
       link.href = exported.download_url;
-      link.download = "selected-stems-mix.mp3";
+      link.download = `${onlyOriginal ? "original" : "selected-stems-mix"}${pitchSuffix}.mp3`;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -573,7 +541,7 @@ export default function AudioStemMixer({
             </button>
           </div>
           <div id="audio-transport-settings" className={`audio-transport-settings ${settingsOpen ? "is-open" : ""}`}>
-            <label className="transport-tone audio-pitch-control" title="Shift pitch without changing speed while preserving formants">
+            <label className="transport-tone audio-pitch-control" title="Shift pitch without changing speed">
               <span>PITCH</span>
               <input
                 type="range"
@@ -587,15 +555,15 @@ export default function AudioStemMixer({
               <output>{pitchSemitones > 0 ? `+${pitchSemitones}` : pitchSemitones}</output>
             </label>
             <button type="button" onClick={() => changePitch(0)} disabled={pitchSemitones === 0}>Reset pitch</button>
-            {mixExportUrl && tracks.some((track) => track.kind === "stem") && (
+            {mixExportUrl && (
               <button
                 type="button"
                 className="mixer-mix-export"
                 disabled={exportingMix}
                 onClick={() => void exportSelectedMix()}
-                title="Download the audible separated tracks with their current volume levels"
+                title="Download what you are hearing, with its volume levels and pitch"
               >
-                {exportingMix ? "Preparing mix…" : "Download mix MP3"}
+                {exportingMix ? "Preparing mix…" : `Download mix MP3${pitchSuffix}`}
               </button>
             )}
             <span className={`transport-led ${playing ? "is-on" : ""}`} aria-hidden="true" />
@@ -603,6 +571,11 @@ export default function AudioStemMixer({
           </div>
         </div>
 
+        {changingKey && (
+          <p className="audio-key-status is-preparing" role="status">
+            Preparing the tracks in the new key. It only takes a while the first time.
+          </p>
+        )}
         <div className={`spectrum-panel ${spectrumExpanded ? "is-expanded" : ""}`} aria-label="Real-time spectrum analyzer from 40 Hz to 16 kHz">
           <canvas ref={spectrumCanvasRef} className="spectrum-canvas" aria-hidden="true" />
           <div className="spectrum-scale"><span>40 Hz</span><span>400 Hz</span><span>4 kHz</span><span>16 kHz</span></div>
@@ -622,7 +595,7 @@ export default function AudioStemMixer({
           const active = selected.has(track.id);
           const isMuted = muted.has(track.id);
           const isSolo = solo.has(track.id);
-          const volume = volumes[track.id] ?? 0.86;
+          const volume = volumes[track.id] ?? DEFAULT_VOLUME;
           return (
             <Fragment key={track.id}>
             <div className={`mixer-track mixer-track-desktop ${active ? "is-active" : ""}`}>
@@ -646,7 +619,7 @@ export default function AudioStemMixer({
                 <button
                   type="button"
                   className={`mixer-toggle solo ${isSolo ? "is-on" : ""}`}
-                  onClick={() => toggleSet(track.id, solo, setSolo)}
+                  onClick={() => toggleSolo(track.id)}
                   aria-pressed={isSolo}
                   aria-label={`Solo ${track.label}`}
                   title="Solo"
@@ -654,7 +627,7 @@ export default function AudioStemMixer({
               </div>
               <strong>{track.label}</strong>
               <span className="mixer-track-kind">{track.kind === "mix" ? "MIX" : "STEM"}</span>
-              <TrackWaveform track={track} position={position} duration={duration} onSeek={seek} />
+              <TrackWaveform track={track} waveform={waveforms?.get(track.id)} position={position} duration={duration} onSeek={seek} />
               <input
                 className="mixer-volume"
                 type="range"
@@ -666,8 +639,6 @@ export default function AudioStemMixer({
                 onChange={(event) => {
                   const next = Number(event.target.value);
                   setVolumes((current) => ({ ...current, [track.id]: next }));
-                  volumesRef.current = { ...volumesRef.current, [track.id]: next };
-                  syncAudioGraph();
                 }}
               />
               <span className="mixer-db">{volume === 0 ? "−∞" : `${Math.round(20 * Math.log10(volume))}`} dB</span>
@@ -676,7 +647,6 @@ export default function AudioStemMixer({
                   <button
                     type="button"
                     className="mixer-guitar-split"
-                    disabled={transcriptionDisabled}
                     onClick={() => onSplitGuitars(track)}
                     title="Separate this guitar track into lead and rhythm guitars"
                   >
@@ -688,14 +658,13 @@ export default function AudioStemMixer({
                 {track.kind === "stem" && track.stemName === "piano" && (
                   <label
                     className={`mixer-model-switch ${transcriptionBackendFor(track) === "high_resolution_piano" ? "is-specialized" : ""}`}
-                    title="Choose the model used only when transcribing this Piano track"
+                    title="Choose the model used to get the notes of this Piano track"
                   >
                     <input
                       type="checkbox"
                       role="switch"
                       aria-label="Use specialized piano model"
                       checked={transcriptionBackendFor(track) === "high_resolution_piano"}
-                      disabled={transcriptionDisabled}
                       onChange={() => togglePianoBackend(track)}
                     />
                     <span>
@@ -710,12 +679,11 @@ export default function AudioStemMixer({
               {onSelectTranscription && (
                 <button
                   type="button"
-                  className={`mixer-transcribe ${transcriptionSourceId === track.id ? "is-selected" : ""}`}
-                  disabled={transcriptionDisabled}
+                  className="mixer-transcribe"
                   onClick={() => onSelectTranscription(track, transcriptionBackendFor(track))}
-                  title={`Use ${track.label} as the source for the next transcription`}
+                  title={`Get the notes and the score of ${track.label}`}
                 >
-                  {transcriptionSourceId === track.id ? "MIDI SOURCE" : "TRANSCRIBE"}
+                  GET NOTES
                 </button>
               )}
               {track.mp3ExportUrl && (
@@ -741,7 +709,7 @@ export default function AudioStemMixer({
                     onClick={() => toggleSelected(track.id)}
                   ><i style={{ background: track.color }} /></button>
                   <button type="button" className={`mixer-toggle ${isMuted ? "is-on" : ""}`} aria-label={`Mute ${track.label}`} aria-pressed={isMuted} onClick={() => toggleSet(track.id, muted, setMuted)}>M</button>
-                  <button type="button" className={`mixer-toggle solo ${isSolo ? "is-on" : ""}`} aria-label={`Solo ${track.label}`} aria-pressed={isSolo} onClick={() => toggleSet(track.id, solo, setSolo)}>S</button>
+                  <button type="button" className={`mixer-toggle solo ${isSolo ? "is-on" : ""}`} aria-label={`Solo ${track.label}`} aria-pressed={isSolo} onClick={() => toggleSolo(track.id)}>S</button>
                 </div>
                 <div><strong>{track.label}</strong><small>{track.kind === "mix" ? "Original mix" : "Separated track"}</small></div>
                 <button
@@ -752,7 +720,7 @@ export default function AudioStemMixer({
                   onClick={() => setOpenTrackMenu((current) => current === track.id ? null : track.id)}
                 >•••</button>
               </header>
-              <TrackWaveform track={track} position={position} duration={duration} onSeek={seek} />
+              <TrackWaveform track={track} waveform={waveforms?.get(track.id)} position={position} duration={duration} onSeek={seek} />
               <label className="mixer-mobile-volume">
                 <span>Volume</span>
                 <input
@@ -765,8 +733,6 @@ export default function AudioStemMixer({
                   onChange={(event) => {
                     const next = Number(event.target.value);
                     setVolumes((current) => ({ ...current, [track.id]: next }));
-                    volumesRef.current = { ...volumesRef.current, [track.id]: next };
-                    syncAudioGraph();
                   }}
                 />
                 <output>{volume === 0 ? "−∞" : `${Math.round(20 * Math.log10(volume))}`} dB</output>
@@ -776,7 +742,7 @@ export default function AudioStemMixer({
                   <button type="button" className="mobile-track-scrim" aria-label="Close track options" onClick={() => setOpenTrackMenu(null)} />
                   <section ref={trackSheetRef} className="mobile-track-sheet" role="dialog" aria-modal="true" aria-label={`${track.label} options`}>
                     <header><strong>{track.label}</strong><button type="button" onClick={() => setOpenTrackMenu(null)} aria-label="Close options">×</button></header>
-                    {track.canSplitGuitars && onSplitGuitars && <button type="button" disabled={transcriptionDisabled} onClick={() => { onSplitGuitars(track); setOpenTrackMenu(null); }}>Split into lead and rhythm guitars</button>}
+                    {track.canSplitGuitars && onSplitGuitars && <button type="button" onClick={() => { onSplitGuitars(track); setOpenTrackMenu(null); }}>Split into lead and rhythm guitars</button>}
                     {track.kind === "stem" && track.stemName === "piano" && (
                       <label className="mobile-piano-model-switch">
                         <span><strong>Piano model</strong><small>{transcriptionBackendFor(track) === "high_resolution_piano" ? "Specialized piano AI" : "MuScriptor"}</small></span>
@@ -785,37 +751,17 @@ export default function AudioStemMixer({
                           role="switch"
                           aria-label="Use specialized piano model"
                           checked={transcriptionBackendFor(track) === "high_resolution_piano"}
-                          disabled={transcriptionDisabled}
                           onChange={() => togglePianoBackend(track)}
                         />
                         <i aria-hidden="true"><b /></i>
                       </label>
                     )}
-                    {onSelectTranscription && <button type="button" disabled={transcriptionDisabled} onClick={() => { onSelectTranscription(track, transcriptionBackendFor(track)); setOpenTrackMenu(null); }}>{track.kind === "stem" ? "Transcribe this track now" : transcriptionSourceId === track.id ? "Selected transcription source" : "Use for multi-instrument transcription"}</button>}
+                    {onSelectTranscription && <button type="button" onClick={() => { onSelectTranscription(track, transcriptionBackendFor(track)); setOpenTrackMenu(null); }}>{track.kind === "stem" ? "Get the notes of this track" : "Get the notes of every instrument"}</button>}
                     {track.mp3ExportUrl && <button type="button" disabled={exporting === track.id} onClick={() => exportMp3(track)}>{exporting === track.id ? "Preparing MP3…" : "Download MP3"}</button>}
                   </section>
                 </>
               )}
             </article>
-            <audio
-                ref={(element) => {
-                  if (element) audioRefs.current.set(track.id, element);
-                  else audioRefs.current.delete(track.id);
-                }}
-                crossOrigin="anonymous"
-                src={track.url}
-                preload="metadata"
-                onLoadedMetadata={(event) => {
-                  const audio = event.currentTarget;
-                  const trackDuration = audio.duration;
-                  audio.volume = 1;
-                  audio.playbackRate = 1;
-                  audio.preservesPitch = false;
-                  if (Number.isFinite(trackDuration)) {
-                    setDuration((current) => Math.max(current, trackDuration));
-                  }
-                }}
-              />
             </Fragment>
           );
         })}
